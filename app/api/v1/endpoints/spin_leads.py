@@ -997,6 +997,16 @@ def merged_page(db, start: int, length: int, search, sort, order, branch, filter
             return True
         return item.get("origin") == "workflow" and bool(services_key) and is_gift(item.get(services_key))
 
+    # The service rule (lead_crm.services_allow): the lead's otherWeddingServices value
+    added_services = {lead.lead_key: crm_spin_leads.services_of(lead) for lead in added_page}
+
+    def services_of(item) -> str | None:
+        key = str(item.get(pk))
+        if key in added_services:
+            return added_services[key]
+        value = item.get(services_key) if services_key else None
+        return None if value is None else str(value)
+
     items = lead_crm.attach(
         db,
         flow,
@@ -1007,6 +1017,7 @@ def merged_page(db, start: int, length: int, search, sort, order, branch, filter
         branch_vendor=lambda i: (branch_of(i) or {}).get("vendor_id"),
         gift=gift_of if flow == SPIN else None,
         received=lambda i: i.get("created_at"),
+        services=services_of if flow == SPIN else None,
     )
     # The lead's branch (store), from the Branches page
     for item in items:

@@ -203,7 +203,8 @@ def fake_workflow_spin_rows(db):
             continue
         branch = branches.get(str(r["branch_id"])) if r.get("branch_id") is not None else None
         out.append((str(r["id"]), (branch or {}).get("city"), r.get("additional_details.pincode"), None,
-                    (branch or {}).get("vendor_id"), is_gift_row(r), r["created_at"]))
+                    (branch or {}).get("vendor_id"), is_gift_row(r), r["created_at"],
+                    r.get("additional_details.otherWeddingServices")))
     return out
 
 

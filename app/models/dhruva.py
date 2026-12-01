@@ -1,4 +1,4 @@
-"""Dhruva -> KOC leads (crm_dhruva_leads): leads Dhruva logins (role "dhruva") add, and admins upload.
+"""Dhruva -> KOC leads (crm_dhruva_leads): leads Dhruva logins (role "dhruva") and admins add and upload.
 
 Lead fields (admins and Dhruva logins): name (required), phone numbers (any number, optional, 10
 digits each; in crm_dhruva_phones; phone / phone_e164 hold the first, for reminders), event dates

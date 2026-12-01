@@ -182,9 +182,10 @@ def update_vendor(vendor_id: int, body: VendorPatch, _: AdminUser, db: DbSession
 
 # ── Statistics ─────────────────────────────────────────────────────────
 def _spin_rows(db: Session) -> list[tuple]:
-    """(lead id, location, pincode, None, branch vendor id, is_gift, received) for every lead in spin:
+    """(lead id, location, pincode, None, branch vendor id, is_gift, received, services) for every lead in spin:
     the live workflow rows (spin_leads.spin_filter) and the CRM's own (crm-<id>, any date, archived
-    ones left out). is_gift + received: the gifts partner rule (lead_crm.PARTNER_RULES)."""
+    ones left out). is_gift + received: the gifts partner rule (lead_crm.PARTNER_RULES); services (the
+    otherWeddingServices value): the service rule (lead_crm.services_allow)."""
     from app.services import crm_spin_leads
     from app.services.branches import branches_by_id
 
@@ -193,8 +194,10 @@ def _spin_rows(db: Session) -> list[tuple]:
     for lead in crm_spin_leads.active(db):
         branch = branches.get(str(lead.branch_id)) if lead.branch_id is not None else None
         added.append((lead.lead_key, (branch or {}).get("city"), crm_spin_leads.pincode_of(lead), None,
-                      (branch or {}).get("vendor_id"), crm_spin_leads.is_gift(lead), lead.created_at))
-    workflow = [(*r[:5], bool(r[5]) if len(r) > 5 else False, r[6] if len(r) > 6 else None)
+                      (branch or {}).get("vendor_id"), crm_spin_leads.is_gift(lead), lead.created_at,
+                      crm_spin_leads.services_of(lead)))
+    workflow = [(*r[:5], bool(r[5]) if len(r) > 5 else False, r[6] if len(r) > 6 else None,
+                 r[7] if len(r) > 7 else None)
                 for r in _workflow_spin_rows(db)]
     return workflow + added
 
@@ -223,6 +226,7 @@ def _workflow_spin_rows(db: Session) -> list[tuple]:
             branch_expr.label("branch") if branch_expr is not None else pk.label("no_branch"),
             sl.gift_expr(table).label("is_gift"),
             (sl._created_column(table) if sl._created_column(table) is not None else pk).label("received"),
+            sl._detail_text(table, sl.GIFT_KEY).label("services"),
         ]
         with read_engine.connect() as conn:
             rows = conn.execute(sa_select(*exprs).select_from(table).where(*base)).all()
@@ -239,6 +243,7 @@ def _workflow_spin_rows(db: Session) -> list[tuple]:
                     (branch or {}).get("vendor_id"),
                     bool(r[4]),                     # gift lead
                     r[5] if sl._created_column(table) is not None else None,   # received (created_at)
+                    r[6],                           # otherWeddingServices (service rule)
                 )
             )
         return out

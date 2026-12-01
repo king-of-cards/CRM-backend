@@ -407,7 +407,7 @@ class SpinListFiltersTest(ApiTestBase, unittest.TestCase):
             self.assertEqual(stats["kpis"]["conversion_total"], sum(c["conversion_amount"] or 0 for c in crm), (who, params))
         with self.logged_in("admin"):
             everything = self.client.get(f"{API}/spin-leads/stats").json()["kpis"]
-        self.assertEqual(everything, {"total": 4, "interested": 0, "not_interested": 0, "quoted_count": 1,
+        self.assertEqual(everything, {"total": 4, "pending": 3, "interested": 0, "not_interested": 0, "quoted_count": 1,
                                       "quoted_total": 30000, "converted": 1, "converted_pct": 25.0,
                                       "conversion_count": 1, "conversion_total": 25000,
                                       "payout_count": 0, "payout_total": 0})

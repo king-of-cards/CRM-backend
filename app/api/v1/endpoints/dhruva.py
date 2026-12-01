@@ -1,16 +1,17 @@
-"""Dhruva -> KOC leads (crm_dhruva_leads): leads Dhruva logins add, and admins upload.
+"""Dhruva -> KOC leads (crm_dhruva_leads): leads Dhruva logins and admins add and upload.
 
 Who:
   admins          everything: upload, add, edit every field, archive / unarchive
-  view-only       read everything (the central 403 on writes)
-  Dhruva logins   see every lead; add, edit the lead fields (name, phone numbers, event dates,
-                  event type, venue); see the KOC fields read-only (403 when sent)
+  view-only       read everything, the upload template included (the central 403 on writes)
+  Dhruva logins   see every lead; add, bulk-upload and edit the lead fields (name, phone numbers,
+                  event dates, event type, venue); see the KOC fields read-only (403 when sent; an
+                  upload's KOC columns are ignored and named in the preview, 403 in the bulk save)
   vendor logins   403 everywhere here (and Dhruva logins get 403 everywhere else)
 
 Fields: see app/models/dhruva.py. sent_at is set when the lead is added or uploaded and never
 edited. Every create and change is logged (GET leads/{id}/activity; also in GET leads/{id}).
 
-Paths (prefix /api/v1/dhruva): leads/template, upload/preview, leads/bulk (admins), leads (POST add,
+Paths (prefix /api/v1/dhruva): leads/template, upload/preview, leads/bulk (admins, Dhruva), leads (POST add,
 GET list), leads/stats, leads/export, leads/filter-options, leads/{id} (GET, PATCH),
 leads/{id}/hot, leads/{id}/archive, leads/{id}/unarchive, leads/{id}/activity, reminders/follow-ups.
 """
@@ -21,7 +22,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 
-from app.api.deps import AdminUser, DbSession, DhruvaSectionUser, OptionalPeriod, PageSize, ReadAdmin
+from app.api.deps import AdminUser, DbSession, DhruvaSectionUser, DhruvaUploader, OptionalPeriod, PageSize
 from app.crud import dhruva as crud
 from app.models.dhruva import ADMIN_FIELDS, LEAD_FIELDS, DhruvaBulkCreate, DhruvaLeadCreate, DhruvaLeadUpdate
 from app.models.user import Role
@@ -74,25 +75,45 @@ def _log_created(db, row, user) -> None:
                              actor_role=user.role)
 
 
-# ── Template (admins and view-only) ────────────────────────────────────
+def _upload_fields(user) -> tuple[str, ...]:
+    """The upload fields this login may set: every field (admins, view-only), the lead fields (Dhruva)."""
+    return parser.FIELDS if user.role in (Role.ADMIN.value, Role.VIEWER.value) else LEAD_FIELDS
+
+
+def _admin_fields_set(item) -> list[str]:
+    """The KOC (admin-only) fields a bulk-save lead sets: sent with a value (empty, null and
+    Needs intervention No / false don't count)."""
+    out = []
+    for key in sorted(item.model_fields_set & set(ADMIN_FIELDS)):
+        value = getattr(item, key)
+        if key == "needs_intervention":
+            if value is True or (isinstance(value, str) and parser.norm(value) not in ("", "no", "n", "false", "0")):
+                out.append(key)
+        elif value is not None and str(value).strip() != "":
+            out.append(key)
+    return out
+
+
+# ── Template (admins and view-only: every column; Dhruva logins: the lead columns) ──
 @router.get("/leads/template", response_class=Response, responses={200: {
     "description": "Upload template: sheet Leads with " + ", ".join(parser.LABELS.values())
                    + " (every column Text) and one example row.",
     "content": {files.XLSX_MEDIA_TYPE: {}, "text/csv": {}}}})
-def template(_user: ReadAdmin, format: Literal["xlsx", "csv"] = Query("xlsx")):
-    headings = [label for _, label in parser.HEADINGS]
-    example = [parser.TEMPLATE_EXAMPLE[key] or None for key, _ in parser.HEADINGS]
+def template(user: DhruvaSectionUser, format: Literal["xlsx", "csv"] = Query("xlsx")):
+    fields = _upload_fields(user)
+    headings = [label for key, label in parser.HEADINGS if key in fields]
+    example = [parser.TEMPLATE_EXAMPLE[key] or None for key, _ in parser.HEADINGS if key in fields]
     if format == "csv":
         content = files.to_csv([files.Column(h, "text", 20) for h in headings], [example])
         media = files.CSV_MEDIA_TYPE
     else:
-        content = _template_xlsx(headings, example)
+        content = _template_xlsx(headings, example, koc=len(fields) == len(parser.FIELDS))
         media = files.XLSX_MEDIA_TYPE
     return Response(content, media_type=media, headers={
         "Content-Disposition": f'attachment; filename="dhruva_to_koc_template.{format}"', "Cache-Control": "no-store"})
 
 
-def _template_xlsx(headings: list[str], example: list) -> bytes:
+def _template_xlsx(headings: list[str], example: list, koc: bool = True) -> bytes:
     from openpyxl import Workbook
     from openpyxl.styles import Font
     from openpyxl.utils import get_column_letter
@@ -110,42 +131,53 @@ def _template_xlsx(headings: list[str], example: list) -> bytes:
         ws.cell(row=2, column=i).value = None if value is None else str(value)
     ws.freeze_panes = "A2"
     info = wb.create_sheet("Instructions")
-    for line in (
+    lines = [
         "One lead per row on the Leads sheet. Only Name is required. Delete the example row before uploading.",
         "Phone numbers: 10 digits each, comma-separated. Duplicates: any same phone number, or (no phone) the same name and first event date.",
         "Event date: real dates as YYYY-MM-DD, comma-separated (2026-12-04, 2026-12-05).",
-        "Update: " + ", ".join(STATUS_LABELS.values()) + " (empty = Pending).",
-        "Needs Dhruva intervention: Yes or No. Amounts in rupees. Follow-up date: YYYY-MM-DD.",
-    ):
+    ]
+    if koc:                                               # the KOC columns (admins' template)
+        lines += ["Update: " + ", ".join(STATUS_LABELS.values()) + " (empty = Pending).",
+                  "Needs Dhruva intervention: Yes or No. Amounts in rupees. Follow-up date: YYYY-MM-DD."]
+    for line in lines:
         info.append([line])
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
 
 
-# ── Upload preview and bulk save (admins) ──────────────────────────────
+# ── Upload preview and bulk save (admins and Dhruva logins) ────────────
 @router.post("/upload/preview")
 def upload_preview(
     db: DbSession,
-    user: AdminUser,
+    user: DhruvaUploader,
     file: UploadFile = File(..., description=".xlsx or .csv, at most 5 MB and 5,000 rows"),
     sheet_name: str | None = Form(None, description='.xlsx only; default the sheet "Leads", else the first'),
 ):
     """Reads and checks the file; saves nothing. Each row: status ok / error / duplicate, flags
     (no_phone), the cleaned values to send to POST /leads/bulk, the errors and the duplicate
-    (in_file: an earlier row; existing: a saved lead)."""
+    (in_file: an earlier row; existing: a saved lead). Dhruva logins: the KOC (admin-only) columns
+    aren't read; they are listed in ignored_columns and admin_only_columns, and values has the lead
+    fields only."""
     content = file.file.read(parser.MAX_FILE_BYTES + 1)
     try:
         data = parser.read_file(file.filename or "", content, sheet_name or None)
     except parser.FileError as exc:
         raise HTTPException(exc.status_code, exc.message) from None
-    leads = [parser.clean_lead(raw) for _, raw in data.rows]
+    fields = _upload_fields(user)
+    admin_only = [heading for heading, key in data.columns.items() if key not in fields]
+    if admin_only:
+        data.columns = {heading: key for heading, key in data.columns.items() if key in fields}
+        data.ignored_columns = data.ignored_columns + admin_only
+        data.rows = [(n, {k: v for k, v in raw.items() if k in fields}) for n, raw in data.rows]
+    keys = None if len(fields) == len(parser.FIELDS) else set(fields)
+    leads = [parser.clean_lead(raw, keys) for _, raw in data.rows]
     duplicates = _check(db, leads)
     rows, counts = [], {"total": len(leads), "valid": 0, "needs_fixing": 0, "duplicates": 0, "no_phone": 0,
                         "duplicates_by_reason": dict.fromkeys(crud.DUPLICATE_REASONS, 0)}
     for (row_number, raw), lead, dup in zip(data.rows, leads, duplicates):
         status_ = _status_of(lead, dup)
-        values = lead.values()
+        values = {k: v for k, v in lead.values().items() if k in fields}
         for problem in lead.errors:          # send back what was written, so the bulk save rejects it again
             if problem["field"] in raw:
                 values[problem["field"]] = parser.as_text(raw[problem["field"]]).strip() or None
@@ -158,15 +190,24 @@ def upload_preview(
         rows.append({"row": row_number, "status": status_, "values": values,
                      "flags": ["no_phone"] if lead.no_phone else [], "errors": lead.errors, "duplicate": dup})
     return {"sheet": data.sheet, "sheets": data.sheets, "heading_row": data.heading_row, "columns": data.columns,
-            "ignored_columns": data.ignored_columns, "rows": rows, "counts": counts}
+            "ignored_columns": data.ignored_columns, "admin_only_columns": admin_only, "rows": rows,
+            "counts": counts}
 
 
 @router.post("/leads/bulk")
-def bulk_create(body: DhruvaBulkCreate, db: DbSession, user: AdminUser):
-    """Admins. Checks every lead again (whatever the preview said), saves the valid ones (sent_at =
-    now), skips duplicates. Returns {added, duplicates_skipped, failed, errors: [{index, field,
-    message}], ids}."""
-    leads = [parser.clean_lead(item.model_dump()) for item in body.leads]
+def bulk_create(body: DhruvaBulkCreate, db: DbSession, user: DhruvaUploader):
+    """Admins and Dhruva logins (created_by = the login). Checks every lead again (whatever the preview
+    said), saves the valid ones (sent_at = now), skips duplicates. Returns {added, duplicates_skipped,
+    failed, errors: [{index, field, message}], ids}. Dhruva logins: 403 when any lead sets a KOC
+    (admin-only) field; only the lead fields are read."""
+    fields = _upload_fields(user)
+    keys = None
+    if len(fields) != len(parser.FIELDS):
+        admin_sent = sorted({key for item in body.leads for key in _admin_fields_set(item)})
+        if admin_sent:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, f"Only admins can set {', '.join(admin_sent)}.")
+        keys = set(fields)
+    leads = [parser.clean_lead(item.model_dump(), keys) for item in body.leads]
     duplicates = _check(db, leads)
     added, skipped, failed, errors = 0, 0, 0, []
     to_save = []

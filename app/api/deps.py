@@ -124,6 +124,18 @@ def require_dhruva_section(user: CurrentUser) -> User:
 DhruvaSectionUser = Annotated[User, Depends(require_dhruva_section)]
 
 
+def require_dhruva_uploader(user: CurrentUser) -> User:
+    """Dhruva -> KOC bulk upload (preview and save): admins and Dhruva logins (view-only and vendor
+    logins: 403)."""
+    if user.role not in (Role.ADMIN.value, Role.DHRUVA.value):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Only admins and Dhruva logins can upload Dhruva leads.")
+    return user
+
+
+DhruvaUploader = Annotated[User, Depends(require_dhruva_uploader)]
+
+
 # Endpoints that admins, view-only and vendor users may call; results are limited to what the viewer may see
 LeadViewer = Annotated[Viewer, Depends(get_viewer)]
 

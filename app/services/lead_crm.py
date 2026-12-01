@@ -11,6 +11,10 @@ Who has a lead (vendor_set):
        sheet     – the sheet's "leads shared" column names a vendor
        branch    – spin leads: the vendor set on the lead's branch (store)
        suggested – the vendors' area rules (pincode / city), see Vendor
+     spin only – the service rule: the automatic vendor is kept only when the lead's Other wedding
+     services name one of the vendor's services (settings.SPIN_VENDOR_SERVICES: Phodeo / OHP:
+     photography, videography; RJ: those or "Not Interested"); otherwise the lead gets no automatic
+     vendor (no falling through to the next rule). Manual vendors are never checked.
   2. plus every partner rule that matches (PARTNER_RULES; first: the gifts vendor, Kraftyz, for spin
      gift leads received on or after WEDDING_GIFTS_FROM) – "partner"; never replacing anyone
   3. minus the vendors removed by hand (crm_lead_assignments "removed": removing sticks).
@@ -243,6 +247,39 @@ class LeadFacts:
     branch_vendor_id: int | None = None
     gift: bool = False
     received: datetime | None = None            # naive UTC: workflow created_at, or the upload's Created
+    services: str | None = None                 # spin: the otherWeddingServices value ("A, B")
+
+
+# ── Service rule: which spin leads a vendor may get automatically ──────
+# Sources whose automatic (sheet / branch / area) vendor must also offer one of the lead's services
+SERVICE_RULE_SOURCES = ("spin",)
+
+
+def vendor_services(vendor_name: str) -> list[str] | None:
+    """The services (settings.SPIN_VENDOR_SERVICES, read on every call; names match any case) a
+    vendor gets spin leads for automatically, or None: no condition (vendor not in the setting)."""
+    from app.core.config import settings
+
+    wanted = vendor_name.strip().casefold()
+    for name, services in (settings.SPIN_VENDOR_SERVICES or {}).items():
+        if name.strip().casefold() == wanted:
+            return list(services or [])
+    return None
+
+
+def services_allow(vendor_name: str, services: str | None) -> bool:
+    """True when the vendor may get a lead with these Other wedding services automatically: the vendor
+    has no condition, or one of the lead's services contains one of its services as whole words
+    (any case: "photography" matches "Photography & Videography"; "not interested" matches
+    "Not Interested"). Gifts, decor, makeup… alone don't match."""
+    allowed = vendor_services(vendor_name)
+    if allowed is None:
+        return True
+    from app.api.v1.endpoints.spin_leads import split_services
+
+    parts = [_norm_text(p) for p in split_services(services)]
+    terms = [_norm_text(t) for t in allowed if str(t or "").strip()]
+    return any(t.strip() and t in p for p in parts for t in terms)
 
 
 @dataclass(frozen=True)
@@ -337,7 +374,10 @@ class Book:
         out: list[tuple[Vendor, str]] = [(v, "manual") for v in added]
         if not out:
             vendor, how = self.main_vendor(facts)
-            if vendor is not None:
+            # Service rule: a spin lead whose services the automatic vendor doesn't take gets no
+            # automatic vendor (no falling through to the next rule)
+            if vendor is not None and (self.source not in SERVICE_RULE_SOURCES
+                                       or services_allow(vendor.name, facts.services)):
                 out.append((vendor, how))
         for rule in PARTNER_RULES:
             if self.source in rule.sources and rule.applies(facts):
@@ -522,6 +562,7 @@ def attach(
     branch_vendor: Callable[[dict], int | None] = lambda _: None,
     gift: Callable[[dict], bool] | None = None,
     received: Callable[[dict], Any] | None = None,
+    services: Callable[[dict], str | None] | None = None,
 ) -> list[dict]:
     """Return copies of `items`, each with its full "crm" object (the overall view and one entry per
     vendor; see for_viewer). One query per table for the whole page."""
@@ -536,7 +577,8 @@ def attach(
         else:
             facts = LeadFacts(str(k), location(item), pincode(item), sheet_vendor(item), branch_vendor(item),
                               bool(gift(item)) if gift is not None else False,
-                              _naive_utc(received(item)) if received is not None else None)
+                              _naive_utc(received(item)) if received is not None else None,
+                              services(item) if services is not None else None)
             crm = book.crm(facts)
             marked = next(iter(book.hot.get(str(k), {}).values()), None)
             copy["follow_up_date"] = crm["follow_up_date"]
@@ -556,9 +598,10 @@ def crm_for_key(session: Session, source: str, lead_key: str, entries: list[tupl
 
 
 def facts_of(row: tuple) -> LeadFacts:
-    """rows: (lead_key, location, pincode, sheet_vendor[, branch_vendor_id[, is_gift[, received]]])."""
+    """rows: (lead_key, location, pincode, sheet_vendor[, branch_vendor_id[, is_gift[, received[, services]]]])."""
     return LeadFacts(str(row[0]), row[1], row[2], row[3], row[4] if len(row) > 4 else None,
-                     bool(row[5]) if len(row) > 5 else False, _naive_utc(row[6]) if len(row) > 6 else None)
+                     bool(row[5]) if len(row) > 5 else False, _naive_utc(row[6]) if len(row) > 6 else None,
+                     row[7] if len(row) > 7 else None)
 
 
 def vendor_sets(session: Session, source: str, rows: Iterable[tuple]) -> dict[str, list[tuple[Vendor, str]]]:

@@ -78,6 +78,15 @@ def is_gift(lead: CrmSpinLead) -> bool:
     return is_gift_details(_details(lead))
 
 
+def services_of(lead: CrmSpinLead) -> str | None:
+    """The lead's Other wedding services (otherWeddingServices, "A, B"), as text: the service rule
+    (lead_crm.services_allow)."""
+    from app.api.v1.endpoints.spin_leads import GIFT_KEY
+
+    value = _details(lead).get(GIFT_KEY)
+    return None if value is None else _text(value)
+
+
 def koc_reason(lead: CrmSpinLead) -> str | None:
     """"budget", "quantity" or None: why the lead is (or isn't) a KOC -> Dhruva lead."""
     from app.api.v1.endpoints.spin_leads import koc_reason as reason_of

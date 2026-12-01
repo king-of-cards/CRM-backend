@@ -280,8 +280,10 @@ class DashboardPeriodTest(ApiTestBase, unittest.TestCase):
                              hot_marked_at=NOW))
             s.commit()
         def k(total, interested=0, not_interested=0, quoted=(0, 0), converted=0, conversion=(0, 0),
-              converted_amount=(0, 0), hot_count=0):
-            return {"leads": total, "total": total, "interested": interested, "not_interested": not_interested,
+              converted_amount=(0, 0), hot_count=0, pending=None):
+            # pending (no Update): by default every lead without one of the counted Updates
+            pending = total - interested - not_interested - converted if pending is None else pending
+            return {"leads": total, "total": total, "pending": pending, "interested": interested, "not_interested": not_interested,
                     "quoted_count": quoted[0], "quoted_total": quoted[1], "converted": converted,
                     "converted_pct": round(converted / total * 100, 1) if total else None,
                     "conversion_count": conversion[0], "conversion_total": conversion[1],

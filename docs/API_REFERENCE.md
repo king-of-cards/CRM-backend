@@ -1036,13 +1036,14 @@ Every lead screen's stats and dashboards return a `kpis` object with the same co
 the same way over the leads they cover:
 
 ```json
-{"total": 120, "interested": 14, "not_interested": 9, "quoted_count": 11, "quoted_total": 1650000,
+{"total": 120, "pending": 80, "interested": 14, "not_interested": 9, "quoted_count": 11, "quoted_total": 1650000,
  "converted": 6, "converted_pct": 5.0, "conversion_count": 5, "conversion_total": 720000}
 ```
 
 | Key | Meaning |
 |---|---|
 | `total` | Leads counted |
+| `pending` | No Update yet (Pending: `update_status` empty, or no CRM details at all). Added 2026-11-30 to every `kpis` (list stats, `/analytics/overview` `kpis` and `outcomes.<source>`, Vendor → KOC, Dhruva, KOC → Dhruva); the screens that already had a separate `pending` / `by_status.pending` keep it |
 | `interested`, `not_interested` | Update is "interested" / "not_interested" |
 | `quoted_count`, `quoted_total` | Leads with a quoted amount, and their sum (rupees) |
 | `converted`, `converted_pct` | Update is "converted"; % of `total`, 1 decimal, `null` with no leads |
@@ -1458,7 +1459,7 @@ lead objects in `next_follow_ups` have no `status_updated_by`. `previous_receive
 ## 13. Dhruva leads
 
 Dhruva → KOC leads: leads Dhruva logins (`role: "dhruva"`, see [Users](#12-users-and-vendor-logins))
-add and admins upload. Tables `crm_dhruva_leads`, `crm_dhruva_phones` and `crm_dhruva_event_dates`
+and admins add and upload. Tables `crm_dhruva_leads`, `crm_dhruva_phones` and `crm_dhruva_event_dates`
 (schema: `migrations/2026-11-17_dhruva.sql`, then `migrations/2026-11-23_dhruva_to_koc_fields.sql`
 and `migrations/2026-11-24_dhruva_phones.sql`). Base
 path: `/api/v1/dhruva`. Hot stars use `crm_hot_leads` with `source="dhruva"` and the lead ID as
@@ -1469,8 +1470,8 @@ path: `/api/v1/dhruva`. Hot stars use `crm_hot_leads` with `source="dhruva"` and
 | | Admins | View only | Dhruva logins | Vendor logins |
 |---|---|---|---|---|
 | See leads (list, details, activity, stats, export, dashboard) | all | all | all | 403 |
-| Template | ✔ | ✔ | 403 | 403 |
-| Upload (preview, bulk save) | ✔ | 403 | **403** | 403 |
+| Template | ✔ | ✔ | ✔ (lead columns only) | 403 |
+| Upload (preview, bulk save) | ✔ | 403 | ✔ (lead fields only; since 2026-11-30) | 403 |
 | Add one lead | ✔ (any field) | 403 | ✔ (lead fields) | 403 |
 | Edit lead fields (name, phone numbers, event dates, event type, venue) | ✔ | 403 | ✔ (any lead) | 403 |
 | Edit KOC fields (WhatsApp status … follow-up date) | ✔ | 403 | **403** (read-only) | 403 |
@@ -1531,9 +1532,9 @@ the lead (`activity`) and paged at `GET /leads/{id}/activity`.
 
 | Method and path | Who | What |
 |---|---|---|
-| `GET /leads/template` | admin, view only | `format=xlsx` (default) or `csv`: sheet **Leads** with exactly the 15 headings (Name, Phone numbers, Event date, Event type, Venue, WhatsApp status, Response, Message sent, Follow-up notes, Comments, Needs Dhruva intervention, Update, Quoted amount, Conversion amount, Follow-up date), **every column formatted as Text**, and one example row (uploaded unchanged it's an error: "This is the example row from the template; delete it"); an Instructions sheet |
-| `POST /upload/preview` | admin | `multipart/form-data`: `file` (`.xlsx` / `.csv`, ≤ 5 MB, ≤ 5,000 rows), `sheet_name` (`.xlsx`; default the sheet **Leads**, else the first). Saves nothing. See below |
-| `POST /leads/bulk` | admin | `{leads: [{name, phones, event_dates, …}]}` (≤ 5,000; the preview rows' `values`, edited). Checks every lead again, saves the valid ones (`source: bulk_upload`, `sent_at` = now), skips duplicates. Returns `{added, duplicates_skipped, failed, errors: [{index, field, message}], ids}` |
+| `GET /leads/template` | admin, view only, Dhruva | `format=xlsx` (default) or `csv`. Dhruva logins: only the 5 lead columns (Name, Phone numbers, Event date, Event type, Venue) and their example, and no Update / amounts lines on the Instructions sheet. Admins and view only: sheet **Leads** with exactly the 15 headings (Name, Phone numbers, Event date, Event type, Venue, WhatsApp status, Response, Message sent, Follow-up notes, Comments, Needs Dhruva intervention, Update, Quoted amount, Conversion amount, Follow-up date), **every column formatted as Text**, and one example row (uploaded unchanged it's an error: "This is the example row from the template; delete it"); an Instructions sheet |
+| `POST /upload/preview` | admin, Dhruva | `multipart/form-data`: `file` (`.xlsx` / `.csv`, ≤ 5 MB, ≤ 5,000 rows), `sheet_name` (`.xlsx`; default the sheet **Leads**, else the first). Saves nothing. Dhruva logins: the same checks, duplicates and counts; the KOC columns are not read (see below). See below |
+| `POST /leads/bulk` | admin, Dhruva | `{leads: [{name, phones, event_dates, …}]}` (≤ 5,000; the preview rows' `values`, edited). Checks every lead again, saves the valid ones (`source: bulk_upload`, `sent_at` = now, `created_by` = the login; activity by the login), skips duplicates. Returns `{added, duplicates_skipped, failed, errors: [{index, field, message}], ids}`. Dhruva logins: **403** `Only admins can set …` (nothing saved) when any lead sets a KOC field (empty, `null` and Needs intervention No / `false` don't count); only the lead fields are read |
 | `POST /leads` | admin, Dhruva | One lead (the fields above plus `allow_duplicate`; KOC fields: admins only, Dhruva logins 403). `sent_at` = now. 201 with the lead; 422 `[{field, message}]`; 409 `{message, duplicate}` |
 | `GET /leads/{id}` | admin, view only, Dhruva | One lead (archived too) with `activity`. 404 if unknown |
 | `PATCH /leads/{id}` | admin, Dhruva | Only the fields sent change; `null` clears one (not `name`). `phones` and `event_dates`: the full new list (add or remove numbers / dates by sending it). Lead fields: both (changed phones, name or dates are checked for duplicates; 409 unless `allow_duplicate`). KOC fields: admins only (`403 "Only admins can change …"`, nothing saved). `sent_at` / unknown fields: 422. Returns the lead with `activity` |
@@ -1546,6 +1547,7 @@ the lead (`activity`) and paged at `GET /leads/{id}/activity`.
   "sheet": "Leads", "sheets": ["Leads"], "heading_row": 1,
   "columns": {"Name": "name", "Phone numbers": "phones", "Event date": "event_dates", "Update": "update_status"},
   "ignored_columns": ["Hot"],
+  "admin_only_columns": [],
   "rows": [
     {"row": 2, "status": "ok", "flags": [], "errors": [], "duplicate": null,
      "values": {"name": "Ravi Kumar", "phones": "9800000002, 9000000002",
@@ -1566,6 +1568,9 @@ the lead (`activity`) and paged at `GET /leads/{id}/activity`.
   Other columns (an export's Sl. No, Sent at, Added by, Updated by, Updated at, Hot; an old Phone /
   Alternate phone column) are ignored
   and listed in `ignored_columns` (Sl. No silently). No Name column: 400.
+- **Dhruva logins:** the KOC columns (WhatsApp status … Follow-up date) are not read or checked; they
+  are listed in `ignored_columns` and in `admin_only_columns` (admins: always `[]`), and each row's
+  `values` has the 5 lead fields only. Everything else (statuses, duplicates, errors, counts) as for admins.
 - **Rows:** empty rows are skipped; `row` is the Excel row number. `status`: `ok` (will be saved),
   `error` (edit `values`, which keep what was written for the wrong fields, and send them to the
   bulk save), `duplicate` (`in_file` with `duplicate_of_row`, or `existing` with `lead_id`).
@@ -1820,7 +1825,8 @@ there were none (the old migration was never applied, and it was deleted).
 - Filter `other_services` (text, contains, any case; max 200), on `GET /spin-leads`, `/stats` and
   `/crm-leads/spin/export` alike, e.g. `?other_services=Wedding%20Gifts%20%26%20Return%20Gifts`.
 - `GET /spin-leads/filter-options` adds `other_services`: `[{value, count}]`, each individual
-  service (values split on commas) with its number of leads, most common first.
+  service (values split on commas) with its number of leads, most common first. The options are the
+  values actually present in the data (workflow rows and CRM spin leads), never a fixed list.
 
 ### Filling from Spin game
 
@@ -2110,13 +2116,43 @@ notes, hot star and activity entries. KOC → Dhruva is unchanged (one row, neve
 
 1. **Unassigned** (`auto_assign: false`): nobody, not even Kraftyz.
 2. **Main vendor(s):** the manual vendors if the lead has any (they replace the automatic one);
-   otherwise the automatic one (sheet → branch → area rules).
+   otherwise the automatic one (sheet → branch → area rules). **Spin only, the service rule:** the
+   automatic vendor is kept only when the lead's Other wedding services name one of that vendor's
+   services (see below); otherwise the lead gets **no** automatic vendor (it does not fall through to
+   the next rule or to the fallback vendor).
 3. **Plus partner rules:** Kraftyz for spin gift leads received on or after `WEDDING_GIFTS_FROM`
    ([section 17](#gift-leads-back-in-spin)). Added, never replacing.
 4. **Minus removed vendors:** a vendor an admin removed never comes back from a rule.
 
 Only active vendors are chosen by rules or can be added. A manual vendor later deactivated keeps
 the lead (and its name).
+
+#### Spin service rule (`SPIN_VENDOR_SERVICES`)
+
+Which spin leads a vendor gets **automatically** (by branch or area rules), by the lead's
+`otherWeddingServices`. Default:
+
+| Vendor | Gets a spin lead automatically when Other wedding services names |
+|---|---|
+| Phodeo | Photography and/or Videography |
+| OHP | Photography and/or Videography |
+| RJ | Photography and/or Videography, or "Not Interested" |
+
+- Matching: case-insensitive, whole words, against each comma-separated service: `photography`
+  matches `Photography & Videography`; `not interested` matches `Not Interested`. Other services
+  (gifts, decor, makeup…) alone don't match. A lead with several services matches if any one does.
+- A setting, in `.env` as JSON (vendor names any case), e.g.
+  `SPIN_VENDOR_SERVICES={"Phodeo": ["photography", "videography"], "OHP": ["photography", "videography"], "RJ": ["photography", "videography", "not interested"]}`.
+  A vendor not named has no condition (e.g. Kraftyz); an empty list means it never gets spin leads
+  automatically; `{}` switches the rule off.
+- Not affected: manual vendors (`vendor_id` / `vendor_ids`, uploads naming a vendor), removed vendors,
+  Unassigned, the Kraftyz gifts partner rule, and the other sources (whatsapp, wedding, wedding planner).
+- Computed when read (nothing is stored), so it applies to every spin lead at once, old and new: the
+  list, vendor visibility, `GET /leads/spin/{key}/crm`, stats, `/vendors/stats` and exports agree. A
+  vendor's copy of the CRM details stays in `crm_lead_meta` if a lead stops being assigned to it, and
+  comes back if the vendor is assigned again.
+- When introduced (2026-11-30, live data): 237 of the 294 automatic RJ / Phodeo / OHP spin
+  assignments were dropped (Phodeo 125, OHP 107, RJ 5), mostly "Not Interested" leads; 1 of them had an Update.
 
 ### The `crm` object
 

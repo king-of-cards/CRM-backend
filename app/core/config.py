@@ -84,6 +84,16 @@ class Settings(BaseSettings):
     # Spin gift leads received on or after this moment (India time, YYYY-MM-DDTHH:MM:SS) also go to the
     # gifts vendor (an extra vendor next to the branch / area one); older gift leads don't
     WEDDING_GIFTS_FROM: datetime = datetime(2026, 11, 21, 0, 0, 0)
+    # Spin leads go AUTOMATICALLY (branch / area rules) to a vendor named here only when the lead's
+    # Other wedding services name one of its services (case-insensitive, whole words, e.g. "photography"
+    # matches "Photography & Videography"); otherwise the lead gets no automatic vendor. Vendors not
+    # named here: no condition. Manual assignments are never affected. JSON in .env, e.g.
+    # SPIN_VENDOR_SERVICES={"Phodeo": ["photography", "videography"], "RJ": ["photography", "not interested"]}
+    SPIN_VENDOR_SERVICES: dict[str, list[str]] = {
+        "Phodeo": ["photography", "videography"],
+        "OHP": ["photography", "videography"],
+        "RJ": ["photography", "videography", "not interested"],
+    }
 
     @model_validator(mode="after")
     def _check_auth_settings(self):

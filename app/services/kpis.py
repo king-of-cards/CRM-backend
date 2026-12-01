@@ -1,6 +1,7 @@
 """The six KPIs shown on every lead screen and the dashboards, computed the same way everywhere.
 
     total              leads counted
+    pending            no Update yet (update_status empty, or no CRM details at all)
     interested         Update is "interested"
     not_interested     Update is "not_interested"
     quoted_count       leads with a quoted amount, and quoted_total: their sum (rupees)
@@ -19,22 +20,24 @@ from sqlmodel import Session, select
 
 from app.models.lead_meta import LeadMeta
 
-KEYS = ("total", "interested", "not_interested", "quoted_count", "quoted_total",
+KEYS = ("total", "pending", "interested", "not_interested", "quoted_count", "quoted_total",
         "converted", "converted_pct", "conversion_count", "conversion_total", "payout_count", "payout_total")
 
 
 def compute(records: Iterable[Any], payout: bool = True) -> dict:
     """records: one per lead; None = no CRM details (Pending, no amounts).
     payout=False: without payout_count / payout_total (the Dhruva sections have no payout yet)."""
-    total = interested = not_interested = converted = 0
+    total = pending = interested = not_interested = converted = 0
     quoted: list[int] = []
     conversion: list[int] = []
     payouts: list[int] = []
     for r in records:
         total += 1
         if r is None:
+            pending += 1
             continue
         status = r.update_status
+        pending += not status
         interested += status == "interested"
         not_interested += status == "not_interested"
         converted += status == "converted"
@@ -47,6 +50,7 @@ def compute(records: Iterable[Any], payout: bool = True) -> dict:
             payouts.append(r.payout_amount)
     return {
         "total": total,
+        "pending": pending,
         "interested": interested,
         "not_interested": not_interested,
         "quoted_count": len(quoted),

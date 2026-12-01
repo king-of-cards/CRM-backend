@@ -84,8 +84,8 @@ class UploadTests(DhruvaTestBase, unittest.TestCase):
         self.assertEqual((rows[11]["values"]["phones"], rows[12]["values"]["event_dates"]),
                          ("9800000013, 12345", "Dec 4th"))
 
-    def test_only_admins_upload(self):
-        for who in ("dhruva", "phodeo"):
+    def test_vendors_cannot_upload(self):
+        for who in ("phodeo",):
             self.assertEqual(self.preview(who).status_code, 403, who)
             self.assertEqual(self.call(who, "POST", "/leads/bulk", json={"leads": []}).status_code, 403, who)
 
@@ -156,7 +156,7 @@ class UploadTests(DhruvaTestBase, unittest.TestCase):
         body = self.preview(content=resp.content).json()                                  # the example row
         self.assertEqual(body["rows"][0]["status"], "error")
         self.assertIn(parser.EXAMPLE_ROW_ERROR, body["rows"][0]["errors"])
-        self.assertEqual(self.call("dhruva", "GET", "/leads/template").status_code, 403)
+        self.assertEqual(self.call("phodeo", "GET", "/leads/template").status_code, 403)
         csv_template = self.call("admin", "GET", "/leads/template", params={"format": "csv"})
         self.assertEqual(next(csv.reader(io.StringIO(csv_template.content.decode("utf-8-sig")))), HEADERS)
 
