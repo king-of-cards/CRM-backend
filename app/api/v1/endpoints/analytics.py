@@ -26,7 +26,7 @@ from app.api.deps import AllTimeDefaultPeriod, DashboardPeriod, DbSession, Dhruv
 from app.core import response_cache
 from app.services import access, kpis, periods
 from app.services.lead_sources import parse_sources
-from app.db.session import engine, read_engine
+from app.db.session import engine, read_connection, read_engine
 from app.models.lead_meta import LeadMeta
 from app.models.wedding_lead import WeddingLead
 from app.models.wedding_plan import WeddingPlan
@@ -187,7 +187,7 @@ def _workflow_spin_rows() -> list[dict] | None:
         if len(exprs) == 1:
             return []
 
-        with read_engine.connect() as conn:
+        with read_connection() as conn:
             rows = conn.execute(sa_select(*exprs).select_from(table).where(*base)).all()
         return [{**dict(zip(names, r)), "key": str(r[0]), "is_workflow": True} for r in rows]
     except Exception:  # noqa: BLE001
@@ -534,11 +534,29 @@ def build_overview() -> dict:
     return _builder(engine, None, period)()
 
 
+# What the overview is built from (app/core/data_version.py); vendor logins also their visible leads
+OVERVIEW_TABLES = ("crm_spin_leads", "crm_whatsapp_leads", "crm_wedding_leads", "crm_wedding_plans",
+                   "crm_vendor_to_koc_leads", "crm_lead_meta", "crm_hot_leads", "workflow")
+
+
+def _overview_version(db, vendor: bool = False):
+    from app.core import data_version
+
+    tables = OVERVIEW_TABLES + (data_version.ALL_SOURCE_TABLES if vendor else ())
+    return (periods.today_ist().isoformat(), data_version.version(db, tuple(dict.fromkeys(tables))))
+
+
 def warm_overview() -> None:
-    """Rebuild the admin's default period (default Top cities sources) in the background (at startup
-    and after every sheet sync)."""
+    """Build the admin's default period (default Top cities sources) in the background (at startup
+    and after every sheet sync); kept until its data changes."""
+    from sqlmodel import Session as _Session
+
     period = periods.default_period()
-    response_cache.warm(_cache_key("admin", period), _builder(engine, None, period))
+
+    def version():
+        with _Session(engine) as db:
+            return _overview_version(db)
+    response_cache.warm_versioned(_cache_key("admin", period), version, _builder(engine, None, period))
 
 
 @router.get("/overview")
@@ -548,21 +566,21 @@ def analytics_overview(viewer: LeadViewer, db: DbSession, period: DashboardPerio
     (IST days, inclusive; default the last 30 days); see `_build` for what each number covers.
     sources: the sources Top cities is computed over."""
     city_sources = _parse_city_sources(sources, OVERVIEW_CITY_DEFAULTS)
-    if refresh:
-        response_cache.clear("analytics")
+    if refresh:                               # asked for: rebuilt now, even if the data looks unchanged
+        response_cache.clear("analytics", versioned=True)
     bind = db.get_bind()
-    if viewer.sees_all:
-        out = response_cache.get(_cache_key("admin", period, city_sources),
-                                 _builder(bind, None, period, None, city_sources),
-                                 fresh=FRESH_SECONDS, stale=STALE_SECONDS)
+    if viewer.sees_all:                       # kept until its data changes (10 min at most)
+        out = response_cache.get_versioned(_cache_key("admin", period, city_sources),
+                                           lambda: _overview_version(db),
+                                           _builder(bind, None, period, None, city_sources))
         return {**out, "sources": list(SOURCES)}
     # Vendor logins: only the KOC -> Vendors sources where they have a lead (access.vendor_sources)
     mine = access.vendor_sources(db, viewer)
     city_sources = tuple(s for s in city_sources if s in mine or s not in SOURCES)
     keys = {source: access.visible_keys(db, viewer, source) for source in SOURCES}
-    out = response_cache.get(_cache_key(("vendor", viewer.vendor_id), period, city_sources),
-                             _builder(bind, keys, period, viewer.vendor_id, city_sources),
-                             fresh=FRESH_SECONDS, stale=FRESH_SECONDS)
+    out = response_cache.get_versioned(_cache_key(("vendor", viewer.vendor_id), period, city_sources),
+                                       lambda: _overview_version(db, vendor=True),
+                                       _builder(bind, keys, period, viewer.vendor_id, city_sources))
     return _only_sources(out, mine)
 
 

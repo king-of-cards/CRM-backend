@@ -13,6 +13,7 @@ from app.api.v1.endpoints.analytics import warm_overview
 from app.api.v1.endpoints.spin_leads import warm_first_pages
 from app.api.v1.router import api_router
 from app.core.config import settings
+from app.core.request_memo import RequestMemoMiddleware
 from app.db.session import engine, read_engine
 from app.services.crm_leads.service import backfill_phone_e164
 from app.services.lead_crm import seed_vendors
@@ -59,6 +60,8 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title=settings.APP_NAME, lifespan=lifespan)
 # Compress JSON responses (lead lists shrink to roughly a fifth)
 app.add_middleware(GZipMiddleware, minimum_size=1000)
+# Each GET request loads shared tables once (app/core/request_memo.py)
+app.add_middleware(RequestMemoMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,

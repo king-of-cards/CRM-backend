@@ -89,6 +89,10 @@ class Settings(BaseSettings):
     # matches "Photography & Videography"); otherwise the lead gets no automatic vendor. Vendors not
     # named here: no condition. Manual assignments are never affected. JSON in .env, e.g.
     # SPIN_VENDOR_SERVICES={"Phodeo": ["photography", "videography"], "RJ": ["photography", "not interested"]}
+    # Cached answers are kept until their data changes (app/core/data_version.py); the data version
+    # itself is re-read at most this often (seconds; 0 = on every request). The app's own changes
+    # reset it at once.
+    DATA_VERSION_REUSE_SECONDS: float = 3
     SPIN_VENDOR_SERVICES: dict[str, list[str]] = {
         "Phodeo": ["photography", "videography"],
         "OHP": ["photography", "videography"],

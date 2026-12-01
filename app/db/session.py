@@ -1,5 +1,7 @@
+from contextlib import contextmanager
 import ssl
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -116,6 +118,34 @@ read_engine = (
     if settings.read_db_enabled
     else None
 )
+
+
+@contextmanager
+def read_connection() -> Iterator[Connection]:
+    """A connection to the read-only workflow database. In a GET request: the request's own one,
+    opened (and pinged) once and closed when the request ends, instead of a pool checkout, ping and
+    rollback for every query; an error rolls it back, so the next query starts clean. Elsewhere
+    (writes, scripts, background refreshes): a new connection, as before."""
+    from app.core import request_memo
+
+    if read_engine is None:
+        raise RuntimeError("Read database is not configured")
+    if not request_memo.active():
+        with read_engine.connect() as conn:
+            yield conn
+        return
+
+    def open_connection() -> Connection:
+        conn = read_engine.connect()
+        request_memo.on_end(conn.close)
+        return conn
+
+    conn = request_memo.get(("read_connection",), open_connection)
+    try:
+        yield conn
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 def get_db() -> Generator[Session, None, None]:

@@ -15,7 +15,7 @@ copies, a copy claimed twice, not in the workflow database).
 --apply re-plans inside one MySQL transaction, checks nothing changed, moves the rows, writes the
 undo SQL (--undo-file, required) and commits; any error or conflict rolls everything back.
 To undo later: run the undo file's statements in MySQL (they restore the old keys and rows).
-The workflow database is only ever read.
+The workflow database is only ever read. Restart the app afterwards so its caches start fresh.
 """
 import argparse
 import sys
@@ -89,7 +89,8 @@ def main() -> None:
             args.undo_file.unlink(missing_ok=True)       # nothing was applied: no undo file
             print("\nFailed: everything was rolled back.")
             raise
-    print(f"\nApplied: {len(the_plan.moves)} lead(s) moved. Undo SQL: {args.undo_file}")
+    print(f"\nApplied: {len(the_plan.moves)} lead(s) moved. Undo SQL: {args.undo_file}. "
+          "Restart the app so its caches start fresh.")
 
 
 if __name__ == "__main__":

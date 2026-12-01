@@ -14,7 +14,8 @@ The workflow database is only read. From the project root, with the venv:
 
 --apply plans again inside one MySQL transaction, fills the leads, adds a "filled_from_workflow"
 activity entry to each, writes the undo SQL (--undo-file, required, must not exist) and commits; any
-error rolls everything back. To undo later: run the undo file in MySQL.
+error rolls everything back. To undo later: run the undo file in MySQL. Restart the app afterwards
+so its caches start fresh.
 """
 import argparse
 import sys
@@ -77,7 +78,7 @@ def main() -> None:
             args.undo_file.unlink(missing_ok=True)           # nothing was applied: no undo file
             print("\nFailed: everything was rolled back.")
             raise
-    print(f"\nApplied. Undo SQL: {args.undo_file}")
+    print(f"\nApplied. Undo SQL: {args.undo_file}. Restart the app so its caches start fresh.")
 
 
 if __name__ == "__main__":

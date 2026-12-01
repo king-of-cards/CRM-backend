@@ -22,7 +22,7 @@ from dataclasses import dataclass
 
 from sqlmodel import Session, select
 
-from app.core import response_cache
+from app.core import data_version, request_memo, response_cache
 from app.models.user import Role, User
 from app.models.vendor_user import VendorUser
 from app.models.wedding_lead import WeddingLead
@@ -108,6 +108,9 @@ def vendor_entries(db: Session, source: str) -> dict[str, list[tuple[int, str]]]
         sets = lead_crm.vendor_sets(db, source, _rows(db, source))
         return {key: [(v.id, how) for v, how in vendors] for key, vendors in sets.items()}
 
+    if request_memo.active():                 # GET requests: kept until its data changes (10 min at most)
+        return response_cache.get_versioned(
+            ("access", source), lambda: data_version.version(db, data_version.SOURCE_TABLES[source]), build)
     return response_cache.get(("access", source), build, fresh=CACHE_SECONDS, stale=CACHE_SECONDS)
 
 
@@ -159,6 +162,10 @@ def vendor_sources(db: Session, viewer: Viewer) -> list[str]:
 
     def build():
         return [s for s in KOC_VENDOR_SOURCES if visible_keys(db, viewer, s)]
+    if request_memo.active():                 # GET requests: kept until the data changes (10 min at most)
+        return list(response_cache.get_versioned(
+            ("access", "vendor_sources", viewer.vendor_id),
+            lambda: data_version.version(db, data_version.ALL_SOURCE_TABLES), build))
     return list(response_cache.get(("access", "vendor_sources", viewer.vendor_id), build,
                                    fresh=CACHE_SECONDS, stale=CACHE_SECONDS))
 
@@ -173,4 +180,7 @@ def sources_for_user(db: Session, user: User) -> list[str]:
 
 def forget() -> None:
     """Call after anything that can change an assignment (CRM details, leads, vendors, branches)."""
+    from app.core import request_memo
+
     response_cache.clear("access")
+    request_memo.clear()

@@ -62,7 +62,7 @@ def seed_branches(session: Session) -> int:
 def import_from_workflow(session: Session) -> dict:
     """Add stores from the workflow database's spin_branch table that aren't here yet.
     Existing stores are left as they are (your edits win). Returns {"added": n, "available": bool}."""
-    from app.db.session import read_engine
+    from app.db.session import read_connection, read_engine
 
     if read_engine is None:
         return {"added": 0, "available": False}
@@ -73,7 +73,7 @@ def import_from_workflow(session: Session) -> dict:
         from app.core.config import settings
 
         table = Table("spin_branch", MetaData(), autoload_with=read_engine, schema=settings.READ_DB_SCHEMA or None)
-        with read_engine.connect() as conn:
+        with read_connection() as conn:
             rows = [dict(r._mapping) for r in conn.execute(sa_select(table))]
     except Exception:  # noqa: BLE001
         logger.warning("Branch import: spin_branch not readable", exc_info=True)
@@ -124,11 +124,25 @@ def branches_by_id(session: Session, max_age: float = 30) -> dict[str, dict]:
     vendor_id is the branch's own vendor, or the automatic one from the area rules."""
     import time
 
-    from app.services.lead_crm import active_vendors
+    from app.core import data_version, request_memo, response_cache
 
+    if request_memo.active():                 # GET requests: kept until branches or vendors change
+        return response_cache.get_versioned(
+            ("branches", "by_id", "versioned"),
+            lambda: data_version.version(session, (data_version.BRANCHES, data_version.VENDORS)),
+            lambda: _build_by_id(session))
     with _lock:
         if _cache["at"] is not None and time.monotonic() - _cache["at"] < max_age:
             return _cache["by_id"]
+    by_id = _build_by_id(session)
+    with _lock:
+        _cache.update(at=time.monotonic(), by_id=by_id)
+    return by_id
+
+
+def _build_by_id(session: Session) -> dict[str, dict]:
+    from app.services.lead_crm import active_vendors
+
     vendors = active_vendors(session)
     active_ids = {v.id for v in vendors}
     by_id = {}
@@ -144,11 +158,12 @@ def branches_by_id(session: Session, max_age: float = 30) -> dict[str, dict]:
             "vendor_auto": fixed is None,
             "is_active": b.is_active,
         }
-    with _lock:
-        _cache.update(at=time.monotonic(), by_id=by_id)
     return by_id
 
 
 def forget_cache() -> None:
+    from app.core import response_cache
+
     with _lock:
         _cache["at"] = None
+    response_cache.clear("branches")

@@ -41,14 +41,14 @@ def _lead_name(db: Session, source: str, lead_key: str) -> str:
                 from sqlalchemy import select as sa_select
 
                 from app.api.v1.endpoints import spin_leads
-                from app.db.session import read_engine
+                from app.db.session import read_connection, read_engine
 
                 if read_engine is not None:
                     table = spin_leads._get_table()
                     key_col = next(iter(table.primary_key.columns))
                     name_col = next((c for c in table.columns if c.name.lower() in ("name", "lead_name", "customer_name")), None)
                     if name_col is not None:
-                        with read_engine.connect() as conn:
+                        with read_connection() as conn:
                             value = conn.execute(sa_select(name_col).where(key_col == int(lead_key))).scalar_one_or_none()
                         if value:
                             return str(value)

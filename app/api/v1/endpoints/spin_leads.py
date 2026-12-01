@@ -41,7 +41,7 @@ from sqlalchemy.exc import NoSuchTableError, SQLAlchemyError
 from app.api.deps import DbSession, LeadViewer, PageSize, common_filter_params
 from app.core import response_cache
 from app.core.config import settings
-from app.db.session import read_engine
+from app.db.session import read_connection, read_engine
 from app.services import access, lead_filters
 
 logger = logging.getLogger(__name__)
@@ -334,6 +334,11 @@ def _discover(conn, table: Table, source: str, base: list[ColumnElement]) -> lis
     ]
 
 
+def json_keys_snapshot() -> dict[str, list[JsonField]]:
+    """The JSON keys discovered so far (no query): part of the workflow data version."""
+    return {s: entry[1] for s, entry in list(_json_cache.items())}
+
+
 def _get_json_fields(table: Table, base: list[ColumnElement]) -> dict[str, list[JsonField]]:
     """Expanded fields per JSON column. Missing or hidden columns are skipped silently."""
     sources = [s for s in JSON_EXPAND_COLUMNS if s in table.c and s not in HIDDEN_COLUMNS]
@@ -345,7 +350,7 @@ def _get_json_fields(table: Table, base: list[ColumnElement]) -> dict[str, list[
         with _json_lock:
             stale = [s for s in sources if expired(s)]
             if stale:
-                with read_engine.connect() as conn:
+                with read_connection() as conn:
                     for s in stale:
                         fields = _discover(conn, table, s, base)
                         _json_cache[s] = (_time.monotonic() + JSON_KEYS_CACHE_SECONDS, fields)
@@ -483,7 +488,7 @@ def spin_filter_options(ids: set[str] | None = None, flow: str = SPIN) -> dict:
             # GROUP BY 1: the JSON key is a bound parameter, so repeating the expression
             # would make PostgreSQL see two different expressions
             query = select(budget_expr.label("v"), func.count()).select_from(table).where(*base).group_by(literal_column("1"))
-            with read_engine.connect() as conn:
+            with read_connection() as conn:
                 rows = [(v, n) for v, n in conn.execute(query).all() if v not in (None, "")]
 
             def first_number(v):
@@ -495,7 +500,7 @@ def spin_filter_options(ids: set[str] | None = None, flow: str = SPIN) -> dict:
         if pin_expr is not None:
             # GROUP BY 1: same reason as above
             query = select(pin_expr.label("p"), func.count()).select_from(table).where(*base).group_by(literal_column("1"))
-            with read_engine.connect() as conn:
+            with read_connection() as conn:
                 rows = [(str(p).strip(), n) for p, n in conn.execute(query).all() if p not in (None, "") and str(p).strip()]
             merged: dict[str, int] = {}
             for p, n in rows:
@@ -504,16 +509,16 @@ def spin_filter_options(ids: set[str] | None = None, flow: str = SPIN) -> dict:
         branch_counts: dict[str, int] = {}
         if branch_expr is not None:
             query = select(branch_expr.label("b"), func.count()).select_from(table).where(*base).group_by(literal_column("1"))
-            with read_engine.connect() as conn:
+            with read_connection() as conn:
                 branch_counts = {str(b): n for b, n in conn.execute(query).all() if b not in (None, "")}
-        with read_engine.connect() as conn:
+        with read_connection() as conn:
             workflow_total = conn.execute(select(func.count()).select_from(table).where(*base)).scalar_one()
         services: dict[str, int] = {}
         if flow == SPIN:
             # GROUP BY 1: same reason as above; each value is split into its services
             query = (select(_detail_text(table, GIFT_KEY).label("s"), func.count()).select_from(table).where(*base)
                      .group_by(literal_column("1")))
-            with read_engine.connect() as conn:
+            with read_connection() as conn:
                 for value, n in conn.execute(query).all():
                     for service in split_services(value):
                         services[service] = services.get(service, 0) + n
@@ -562,7 +567,7 @@ def _workflow_branch_counts(flow: str = SPIN) -> dict[str, int]:
         if expr is None:
             return {}
         query = select(expr.label("b"), func.count()).select_from(table).where(*base).group_by(literal_column("1"))
-        with read_engine.connect() as conn:
+        with read_connection() as conn:
             return {str(b): n for b, n in conn.execute(query).all() if b is not None}
     except Exception:  # noqa: BLE001
         logger.warning("spin-leads: branch counts unavailable", exc_info=True)
@@ -723,7 +728,7 @@ def list_spin_leads(
 
     if keys_only:
         try:
-            with read_engine.connect() as conn:
+            with read_connection() as conn:
                 keys = [str(k) for k in conn.execute(select(pk_text).where(*conditions)).scalars()]
         except SQLAlchemyError as exc:
             raise _db_error(exc, "query")
@@ -739,7 +744,7 @@ def list_spin_leads(
     count_query = select(func.count()).select_from(table).where(*conditions)
 
     try:
-        with read_engine.connect() as conn:
+        with read_connection() as conn:
             total = conn.execute(count_query).scalar_one()
             rows = conn.execute(query).all()
     except SQLAlchemyError as exc:
@@ -843,12 +848,19 @@ def filter_options(viewer, db, flow: str = SPIN) -> dict:
     from app.services.branches import branches_by_id
     from app.services.stores import store_for
 
+    from app.core import data_version
+
     visible = access.visible_keys(db, viewer, flow)
     if visible is None:                       # every lead of the flow (admins; Dhruva logins on koc_to_dhruva)
-        base = response_cache.get(("spin", "filter-options") + (() if flow == SPIN else (flow,)),
-                                  lambda: spin_filter_options(None, flow), fresh=600, stale=3600)
-    else:
-        base = spin_filter_options({k for k in visible if not k.startswith("crm-")}, flow)
+        # workflow counts only: kept until the workflow data changes (10 min at most)
+        base = response_cache.get_versioned(("spin", "filter-options") + (() if flow == SPIN else (flow,)),
+                                            lambda: data_version.version(db, (data_version.WORKFLOW,)),
+                                            lambda: spin_filter_options(None, flow))
+    else:                                     # a vendor's leads: kept until they or the workflow data change
+        base = response_cache.get_versioned(
+            ("spin", "filter-options", "vendor", viewer.vendor_id, flow),
+            lambda: data_version.version(db, data_version.SOURCE_TABLES[flow]),
+            lambda: spin_filter_options({k for k in visible if not k.startswith("crm-")}, flow))
     crm = [lead for lead in crm_spin_leads.active(db, flow) if visible is None or lead.lead_key in visible]
 
     branch_counts = dict(base.get("workflow_branches", {}))

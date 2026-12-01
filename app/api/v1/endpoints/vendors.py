@@ -15,7 +15,7 @@ from sqlmodel import Session, select
 
 from app.api.deps import AdminUser, DbSession, LeadViewer, ReadAdmin
 from app.core import response_cache
-from app.db.session import engine, read_engine
+from app.db.session import engine, read_connection, read_engine
 from app.models.vendor import Vendor
 from app.models.wedding_lead import WeddingLead
 from app.models.wedding_plan import WeddingPlan
@@ -185,7 +185,13 @@ def _spin_rows(db: Session) -> list[tuple]:
     """(lead id, location, pincode, None, branch vendor id, is_gift, received, services) for every lead in spin:
     the live workflow rows (spin_leads.spin_filter) and the CRM's own (crm-<id>, any date, archived
     ones left out). is_gift + received: the gifts partner rule (lead_crm.PARTNER_RULES); services (the
-    otherWeddingServices value): the service rule (lead_crm.services_allow)."""
+    otherWeddingServices value): the service rule (lead_crm.services_allow). Loaded once per GET request."""
+    from app.core import request_memo
+
+    return list(request_memo.get(("vendors._spin_rows", db), lambda: _load_spin_rows(db)))
+
+
+def _load_spin_rows(db: Session) -> list[tuple]:
     from app.services import crm_spin_leads
     from app.services.branches import branches_by_id
 
@@ -228,7 +234,7 @@ def _workflow_spin_rows(db: Session) -> list[tuple]:
             (sl._created_column(table) if sl._created_column(table) is not None else pk).label("received"),
             sl._detail_text(table, sl.GIFT_KEY).label("services"),
         ]
-        with read_engine.connect() as conn:
+        with read_connection() as conn:
             rows = conn.execute(sa_select(*exprs).select_from(table).where(*base)).all()
         branches = branches_by_id(db)
         out = []

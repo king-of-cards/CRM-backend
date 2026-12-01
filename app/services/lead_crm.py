@@ -120,13 +120,16 @@ def vendor_snapshot(session: Session) -> tuple[list[Vendor], dict[int, Vendor]]:
     """(active_vendors, vendors_by_id) for read paths (Book: lists, visibility, dashboards), from one
     query, cached briefly as detached copies (never added to a session). Vendor and branch changes
     clear it (response_cache.clear("vendors")); writes that check a vendor read the database."""
-    from app.core import response_cache
+    from app.core import data_version, request_memo, response_cache
 
     def build():
         rows = [Vendor(**v.model_dump()) for v in session.exec(select(Vendor))]
         active = sorted((v for v in rows if v.is_active), key=lambda v: (v.priority, v.id))
         return active, {v.id: v for v in rows}
 
+    if request_memo.active():                 # GET requests: kept until crm_vendors changes
+        return response_cache.get_versioned(("vendors", "snapshot", "versioned"),
+                                            lambda: data_version.version(session, (data_version.VENDORS,)), build)
     return response_cache.get(("vendors", "snapshot"), build, fresh=VENDOR_CACHE_SECONDS, stale=VENDOR_CACHE_SECONDS)
 
 
@@ -337,13 +340,27 @@ class Book:
         if wanted == []:
             self.names = {}
             return
-        for chunk in ([None] if wanted is None else list(_chunks(wanted))):
-            for m in session.exec(_where(select(LeadMeta), LeadMeta, source, chunk)):
+        from app.core import request_memo
+
+        if wanted is not None and request_memo.active():
+            # GET requests: these leads' rows from the source's rows kept in memory (_rows), instead
+            # of one query per 500 leads and table (each lead's rows in the same order)
+            keep = set(wanted)
+
+            def only(model, order_by=None) -> list:
+                return [r for r in _rows(session, model, source, None, order_by=order_by) if r.lead_key in keep]
+            loads = [(only(LeadMeta), only(LeadAssignment, LeadAssignment.id), only(CrmHotLead))]
+        else:
+            loads = ((_rows(session, LeadMeta, source, chunk),
+                      _rows(session, LeadAssignment, source, chunk, order_by=LeadAssignment.id),
+                      _rows(session, CrmHotLead, source, chunk))
+                     for chunk in ([None] if wanted is None else list(_chunks(wanted))))
+        for metas, assignments, hots in loads:
+            for m in metas:
                 self.copies.setdefault(m.lead_key, {})[m.copy_vendor_id or 0] = m
-            for a in session.exec(_where(select(LeadAssignment), LeadAssignment, source, chunk)
-                                  .order_by(LeadAssignment.id)):
+            for a in assignments:
                 self.assigned.setdefault(a.lead_key, []).append(a)
-            for h in session.exec(_where(select(CrmHotLead), CrmHotLead, source, chunk)):
+            for h in hots:
                 self.hot.setdefault(h.lead_key, {})[h.vendor_id or 0] = h
         self.names = user_names(session, (m.updated_by for c in self.copies.values() for m in c.values()))
 
@@ -434,6 +451,37 @@ def _where(query, model, source: str, keys: list[str] | None):
     return query if keys is None else query.where(model.lead_key.in_(keys))
 
 
+def _rows(session: Session, model, source: str, keys: list[str] | None, order_by=None) -> list:
+    """The model's rows of one source (keys: only these leads). Every row of a source (keys None) is
+    loaded once per GET request (request_memo): the same query, so the same rows in the same order."""
+    query = _where(select(model), model, source, keys)
+    if order_by is not None:
+        query = query.order_by(order_by)
+    if keys is not None:
+        return list(session.exec(query))
+    from app.core import data_version, request_memo, response_cache
+
+    if not request_memo.active():
+        return list(session.exec(query))      # writes, scripts: straight from the database
+
+    def every_source() -> list:
+        # GET requests: the whole table in one query (every source at once, in id order, which is
+        # also each source's own order), kept until the table changes; read-only
+        from app.services.crm_spin_leads import detached_rows
+
+        table = model.__tablename__
+        return response_cache.get_versioned(
+            ("access", "lead_crm._all_rows", table),
+            lambda: data_version.version(session, (table,)),
+            lambda: detached_rows(session, lambda own: own.exec(select(model).order_by(model.id))))
+
+    def kept() -> list:
+        all_rows = request_memo.get(("lead_crm._all_rows", model.__tablename__, session), every_source)
+        return [r for r in all_rows if r.source == source]
+
+    return request_memo.get(("lead_crm._rows", model.__tablename__, source, order_by is not None, session), kept)
+
+
 # Overall Update of a lead with several copies: the furthest one (converted if any vendor converted)
 STATUS_RANK = ("converted", "purchased_with_us", "interested", "will_call_back", "not_converted",
                "purchased_elsewhere", "not_interested")
@@ -505,11 +553,13 @@ def _record(copies: list[LeadMeta]) -> Record | None:
 def records(session: Session, source: str, vendor_id: int | None = None) -> dict[str, Any]:
     """{lead key: CRM values}: overall (every copy of the lead merged: merge_copies), or with
     vendor_id only that vendor's copy. A lead without CRM details is missing (= Pending)."""
-    query = select(LeadMeta).where(LeadMeta.source == source)
-    if vendor_id is not None:
-        query = query.where(LeadMeta.copy_vendor_id == vendor_id)
+    if vendor_id is None:
+        rows = _rows(session, LeadMeta, source, None)      # the same query as Book's (once per request)
+    else:
+        rows = session.exec(select(LeadMeta).where(LeadMeta.source == source,
+                                                   LeadMeta.copy_vendor_id == vendor_id))
     by_key: dict[str, list[LeadMeta]] = {}
-    for m in session.exec(query):
+    for m in rows:
         by_key.setdefault(m.lead_key, []).append(m)
     return {k: _record(v) for k, v in by_key.items()}
 

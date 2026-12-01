@@ -153,7 +153,13 @@ def rows(db: Session) -> list[dict] | None:
         if built is None:
             raise _Unavailable()
         return built
+    from app.core import data_version, request_memo
+
     try:
+        if request_memo.active():             # GET requests: kept until its data changes (10 min at most)
+            return response_cache.get_versioned(
+                ("access", "koc_rows"),
+                lambda: data_version.version(db, (data_version.KOC_LEADS, data_version.WORKFLOW)), build)
         return response_cache.get(("access", "koc_rows"), build, fresh=CACHE_SECONDS, stale=CACHE_SECONDS)
     except _Unavailable:
         return None

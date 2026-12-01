@@ -202,11 +202,7 @@ def matching(
     for name in ("ids_in", "ids_not_in"):            # thousands of keys: one set, not one per lead
         if flt.get(name) is not None:
             flt[name] = _key_set(flt[name])
-    leads = [
-        lead
-        for lead in session.exec(select(model).where(model.is_deleted == False))  # noqa: E712
-        if _in_flow(lead, flow) and _matches(lead, term, branch, flt)
-    ]
+    leads = [lead for lead in active(session, flow) if _matches(lead, term, branch, flt)]   # same rows, same order
     desc = order == "desc"
     leads.sort(key=lambda lead: lead.id or 0, reverse=desc)         # tie-break, as the primary key
     if sort:
@@ -220,9 +216,51 @@ def matching(
 def active(session: Session, flow: str | None = "spin") -> list[CrmSpinLead]:
     """CRM rows of the view that count (archived ones are hidden from lists, counts and exports).
     flow koc_to_dhruva: its uploaded rows."""
+    from app.core import request_memo
+
     model = _model(flow)
-    return [lead for lead in session.exec(select(model).where(model.is_deleted == False))  # noqa: E712
-            if _in_flow(lead, flow)]
+
+    def load(s: Session) -> list:
+        return [lead for lead in s.exec(select(model).where(model.is_deleted == False))  # noqa: E712
+                if _in_flow(lead, flow)]
+
+    if not request_memo.active():
+        return load(session)                  # writes, scripts: straight from the database
+    return list(request_memo.get(("crm_spin_leads.active", flow, session), lambda: _kept(session, model, flow, load)))
+
+
+def _kept(session: Session, model, flow: str | None, load) -> list:
+    """GET requests: the rows kept until the table changes (data_version), loaded in a session of
+    their own (detached_rows), so they are shared read-only and never touch the request's session."""
+    from app.core import data_version, response_cache
+
+    table = model.__tablename__
+    return response_cache.get_versioned(
+        ("access", "crm_spin_leads.active", table, flow), lambda: data_version.version(session, (table,)),
+        lambda: detached_rows(session, load))
+
+
+def detached_rows(session: Session, load) -> list:
+    """load(s) in the request's loader session (one per GET request and database, closed when the
+    request ends), then detach the rows (every column already loaded): they belong to no session
+    and are only read, so they can be shared."""
+    from app.core import request_memo
+
+    bind = session.get_bind()
+
+    def open_loader() -> Session:
+        own = Session(bind)
+        request_memo.on_end(own.close)
+        return own
+
+    own = request_memo.get(("loader_session", bind), open_loader) if request_memo.active() else None
+    if own is None:                           # (not used outside requests)
+        with Session(bind) as temporary:
+            rows = list(load(temporary))
+        return rows
+    rows = list(load(own))
+    own.expunge_all()
+    return rows
 
 
 def pincode_of(lead: CrmSpinLead) -> str | None:

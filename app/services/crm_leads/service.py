@@ -318,7 +318,7 @@ def workflow_phones(e164s: set[str], by_last10: bool = False) -> dict[str, list[
     in_spin, and every row for KOC -> Dhruva). by_last10: every row whose phone ends with the same
     10 digits, keyed by those 10 digits. Read-only. No workflow database configured = no workflow
     leads. Raises WorkflowUnavailable on errors."""
-    from app.db.session import read_engine
+    from app.db.session import read_connection, read_engine
 
     if read_engine is None or not e164s:
         return {}
@@ -339,7 +339,7 @@ def workflow_phones(e164s: set[str], by_last10: bool = False) -> dict[str, list[
         extra = [table.c[c] for c in names] + ([created_col] if created_col is not None else [])
         details_col = table.c.get(sl.REQUIRED_JSON_COLUMN)
         found: dict[str, list[WorkflowHit]] = {}
-        with read_engine.connect() as conn:
+        with read_connection() as conn:
             for chunk in _chunks(sorted({phones.last10(e) for e in e164s})):
                 cols = [pk, table.c.phone, live, in_spin, *extra] + ([details_col] if details_col is not None else [])
                 for row in conn.execute(sa_select(*cols).where(tail.in_(chunk))):

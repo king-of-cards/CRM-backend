@@ -22,6 +22,8 @@ os.environ.update({
     # Spin service rule off (no vendor has a service condition), so the fixtures' automatic vendors stay
     # as they were; tests/test_spin_service_rule.py switches it on
     "SPIN_VENDOR_SERVICES": "{}",
+    # Data versions re-read on every request, so a direct database change shows at once
+    "DATA_VERSION_REUSE_SECONDS": "0",
 })
 
 import hashlib  # noqa: E402

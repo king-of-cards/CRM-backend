@@ -93,16 +93,19 @@ class _Visibility:
 
 
 # ── Per page ───────────────────────────────────────────────────────────
-def _koc_copies(db: Session, workflow: list[tuple[str, str]], e164s: set[str] | None = None) -> list[tuple]:
+def _koc_copies(db: Session, workflow: list[tuple[str, str]], e164s: set[str] | None = None,
+                uploads: list[tuple[str, str]] | None = None) -> list[tuple]:
     """KOC -> Dhruva leads with these phones: its live workflow rows (same keys as the workflow;
-    workflow = (lead id, e164) of every workflow row found) and its uploaded rows (kd-<id>)."""
+    workflow = (lead id, e164) of every workflow row found) and its uploaded rows (kd-<id>).
+    uploads: those uploaded rows when already read (_crm_matches), else read here."""
     from app.services import koc_dhruva
 
     koc_keys = koc_dhruva.keys(db)
     out = [(KOC_TO_DHRUVA, key, e164, None, None) for key, e164 in workflow if key in koc_keys]
     if e164s:
-        out += [(KOC_TO_DHRUVA, key, e164, None, None) for key, e164 in _koc_uploads(db, sorted(e164s))
-                if key in koc_keys]
+        if uploads is None:
+            uploads = _koc_uploads(db, sorted(e164s))
+        out += [(KOC_TO_DHRUVA, key, e164, None, None) for key, e164 in uploads if key in koc_keys]
     return out
 
 
@@ -116,20 +119,71 @@ def _koc_uploads(db: Session, chunk: list[str] | None = None) -> list[tuple[str,
     return [(lead.lead_key, lead.phone_e164) for lead in db.exec(query) if lead.phone_e164]
 
 
-def _matches(db: Session, e164s: set[str], include_koc: bool = False) -> list[tuple[str, str, str, int | None, str | None]]:
-    """(place, key, e164, vendor_id, vendor_name) of every lead with one of these phones.
-    include_koc: also KOC -> Dhruva (only admins and view-only logins may see it)."""
+KOC_UPLOAD = "koc_upload"            # _crm_matches only: a KOC -> Dhruva uploaded row (kd-<id>)
+
+
+def _crm_matches(db: Session, chunk: list[str], indian: list[str], include_koc: bool) -> list[tuple]:
+    """Every CRM-database match of these phones in ONE query (UNION ALL) instead of one query per
+    table: (place, key, e164, vendor_id, vendor_name) from the 4 sources' tables (archived too),
+    Vendor -> KOC (by its 10-digit phone, with the vendor), Dhruva phone numbers and, with
+    include_koc, the KOC -> Dhruva uploaded rows (place KOC_UPLOAD). The same rows as the per-table
+    queries it replaced; the callers don't depend on the order of the rows."""
+    from sqlalchemy import Integer, String, cast, literal, null, union_all
+    from sqlalchemy import select as sa_select
+
+    from app.models.dhruva import DhruvaPhone
+    from app.models.koc_dhruva_lead import KOC_KEY_PREFIX, KocDhruvaLead
     from app.models.vendor import Vendor
     from app.models.vendor_to_koc import VendorToKocLead
+
+    def part(place: str, key, phone, condition, vendor_id=None, vendor_name=None):
+        return sa_select(literal(place, String).label("place"), cast(key, String).label("k"),
+                         cast(phone, String).label("phone"),
+                         (vendor_id if vendor_id is not None else cast(null(), Integer)).label("vendor_id"),
+                         (vendor_name if vendor_name is not None else cast(null(), String)).label("vendor_name")
+                         ).where(condition)
+
+    parts = []
+    for source in CRM_TABLE_SOURCES:
+        model, key_col, _, _ = _key_column(source)
+        parts.append(part(source, key_col, model.phone_e164, col(model.phone_e164).in_(chunk)))
+    if indian:
+        parts.append(part(VTK, VendorToKocLead.id, VendorToKocLead.phone, col(VendorToKocLead.phone).in_(indian),
+                          vendor_id=VendorToKocLead.vendor_id, vendor_name=Vendor.name)
+                     .join_from(VendorToKocLead, Vendor, col(Vendor.id) == VendorToKocLead.vendor_id))
+    parts.append(part(DHRUVA, DhruvaPhone.lead_id, DhruvaPhone.phone_e164, col(DhruvaPhone.phone_e164).in_(chunk)))
+    if include_koc:
+        parts.append(part(KOC_UPLOAD, KocDhruvaLead.id, KocDhruvaLead.phone_e164,
+                          col(KocDhruvaLead.phone_e164).in_(chunk)))
+    out: list[tuple] = []
+    dhruva: set[tuple[str, str]] = set()
+    for place, key, phone, vendor_id, vendor_name in db.execute(union_all(*parts)).all():
+        if place in CRM_TABLE_SOURCES:
+            out.append((place, _key_column(place)[2](key), phone, None, None))
+        elif place == VTK:
+            out.append((VTK, str(key), vtk_e164(phone), vendor_id, vendor_name))
+        elif place == DHRUVA:
+            dhruva.add((str(key), phone))                    # a lead once per phone (as before)
+        elif phone:                                          # KOC_UPLOAD
+            out.append((KOC_UPLOAD, f"{KOC_KEY_PREFIX}{key}", phone, None, None))
+    out += [(DHRUVA, key, phone, None, None) for key, phone in dhruva]
+    return out
+
+
+def _matches(db: Session, e164s: set[str], include_koc: bool = False) -> list[tuple[str, str, str, int | None, str | None]]:
+    """(place, key, e164, vendor_id, vendor_name) of every lead with one of these phones.
+    include_koc: also KOC -> Dhruva (only admins and view-only logins may see it). Two queries:
+    the CRM database (_crm_matches, one UNION ALL) and the workflow database."""
     from app.services.crm_leads import service
 
     out: list[tuple] = []
     if not e164s:
         return out
     chunk = sorted(e164s)
-    for source in CRM_TABLE_SOURCES:                         # one query per table
-        for place, key, e164 in _crm_rows(db, source, lambda m: col(m.phone_e164).in_(chunk)):
-            out.append((place, key, e164, None, None))
+    indian = sorted({e[3:] for e in e164s if e.startswith("+91") and len(e) == 13})
+    crm = _crm_matches(db, chunk, indian, include_koc)
+    uploads = [(key, e164) for place, key, e164, _, _ in crm if place == KOC_UPLOAD]
+    out += [m for m in crm if m[0] != KOC_UPLOAD]
     workflow: list[tuple[str, str]] = []
     try:                                                     # workflow (read-only PostgreSQL): every row
         for e164, hits in service.workflow_phones(e164s).items():
@@ -137,19 +191,8 @@ def _matches(db: Session, e164s: set[str], include_koc: bool = False) -> list[tu
             out += [(SPIN, str(h.lead_id), e164, None, None) for h in hits if h.in_spin]
     except service.WorkflowUnavailable:
         logger.warning("also_in: workflow database unavailable; spin workflow leads left out")
-    indian = sorted({e[3:] for e in e164s if e.startswith("+91") and len(e) == 13})
-    if indian:
-        rows = db.exec(select(VendorToKocLead.id, VendorToKocLead.phone, VendorToKocLead.vendor_id, Vendor.name)
-                       .join(Vendor, col(Vendor.id) == VendorToKocLead.vendor_id)
-                       .where(col(VendorToKocLead.phone).in_(indian)))
-        out += [(VTK, str(i), vtk_e164(p), v, name) for i, p, v, name in rows]
-    from app.models.dhruva import DhruvaPhone
-    for lead_id, e164 in set(db.exec(select(DhruvaPhone.lead_id, DhruvaPhone.phone_e164).where(
-            col(DhruvaPhone.phone_e164).in_(chunk)))):
-        if e164 in e164s:
-            out.append((DHRUVA, str(lead_id), e164, None, None))
     if include_koc:
-        out += _koc_copies(db, workflow, e164s)
+        out += _koc_copies(db, workflow, e164s, uploads)
     return out
 
 
@@ -227,7 +270,7 @@ def _workflow_index() -> dict[str, tuple[str | None, bool, bool]]:
         from sqlalchemy import select as sa_select
 
         from app.api.v1.endpoints import spin_leads as sl
-        from app.db.session import read_engine
+        from app.db.session import read_connection, read_engine
 
         if read_engine is None:
             return {}
@@ -235,7 +278,7 @@ def _workflow_index() -> dict[str, tuple[str | None, bool, bool]]:
         pk = list(table.primary_key.columns)[0]
         gift = func.coalesce(sl.gift_expr(table), false()).label("is_gift")
         in_spin = func.coalesce(and_(*sl.spin_filter(table)), false()).label("in_spin")
-        with read_engine.connect() as conn:
+        with read_connection() as conn:
             return {str(i): (phones.normalize(p, lenient=True).e164 if p else None, bool(s), bool(g))
                     for i, p, s, g in conn.execute(sa_select(pk, table.c.phone, in_spin, gift))}
     try:
