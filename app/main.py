@@ -18,6 +18,7 @@ from app.db.session import engine, read_engine
 from app.services.crm_leads.service import backfill_phone_e164
 from app.services.lead_crm import seed_vendors
 from app.services.sync_scheduler import sync_loop
+from app.services.whatsapp_worker import worker_loop
 
 logger = logging.getLogger(__name__)
 
@@ -47,10 +48,13 @@ async def lifespan(app: FastAPI):
 
     # Google Sheet → database sync every GOOGLE_SHEETS_SYNC_MINUTES (0 = off)
     sync_task = asyncio.create_task(sync_loop())
+    # Queued WhatsApp alerts → KwikEngage every WHATSAPP_WORKER_SECONDS (0 = off)
+    whatsapp_task = asyncio.create_task(worker_loop())
     yield
-    sync_task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await sync_task
+    for task in (sync_task, whatsapp_task):
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
     engine.dispose()
     if read_engine is not None:

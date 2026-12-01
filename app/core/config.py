@@ -99,6 +99,26 @@ class Settings(BaseSettings):
         "RJ": ["photography", "videography", "not interested"],
     }
 
+    # ── WhatsApp alerts through KwikEngage (app/services/whatsapp_alerts.py) ──
+    # Master switch: false = vendor leads queue no alerts (the test send still works)
+    WHATSAPP_ALERTS_ENABLED: bool = False
+    KWIKENGAGE_BASE_URL: str = "https://api.kwikengage.ai/send-message/v2"
+    KWIKENGAGE_API_KEY: str = ""   # secret: only in .env, never in Git
+    # Approved template ids. Per lead: {{1}} vendor {{2}} lead name {{3}} phone {{4}} city {{5}} added by.
+    # Bulk upload: {{1}} vendor {{2}} number of leads {{3}} added by
+    KWIKENGAGE_LEAD_TEMPLATE_ID: str = ""
+    KWIKENGAGE_BULK_TEMPLATE_ID: str = ""
+    KWIKENGAGE_TEMPLATE_LANGUAGE: str = "en"
+    # How "to" is sent: digits = 919845012345, e164 = +919845012345
+    KWIKENGAGE_PHONE_FORMAT: Literal["digits", "e164"] = "digits"
+    KWIKENGAGE_TIMEOUT_SECONDS: float = Field(default=15, gt=0)
+    # The background sender checks the queue this often; 0 = off
+    WHATSAPP_WORKER_SECONDS: int = Field(default=15, ge=0)
+    # Secret part of the delivery webhook URL given to KwikEngage:
+    #   https://<your domain>/api/v1/whatsapp-alerts/webhook/delivery?token=<this>
+    # Empty = the webhook is off.
+    KWIKENGAGE_WEBHOOK_TOKEN: str = ""
+
     @model_validator(mode="after")
     def _check_auth_settings(self):
         if "*" in self.CORS_ORIGINS:

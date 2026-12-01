@@ -36,6 +36,7 @@ per-vendor access rules, and the CRM details endpoint `PUT /leads/{source}/{lead
 17. [Spin: cut-off, gift leads and history upload](#17-spin-cut-off-gift-leads-and-history-upload)
 18. [KOC → Dhruva](#18-koc--dhruva)
 19. [Several vendors per lead](#19-several-vendors-per-lead)
+20. [WhatsApp alerts (KwikEngage)](#20-whatsapp-alerts-kwikengage)
 
 ---
 
@@ -2280,3 +2281,42 @@ venv\Scripts\python scripts\migrate_lead_vendors.py --sheet C:\vendorcrm\CRM-bac
 
 `scripts/rekey_spin_history.py` (section 17) only handles the one-row-per-lead data from before this
 migration and refuses to run after it.
+
+---
+
+## 20. WhatsApp alerts (KwikEngage)
+
+When a **vendor login adds Vendor → KOC leads** (`POST /vendor-to-koc/leads` or
+`POST /vendor-to-koc/leads/bulk`), every **active** number on the recipient list gets a WhatsApp
+template message through KwikEngage:
+
+| What was saved | Template | Parameters |
+|---|---|---|
+| One lead (manual add, or an upload that saved exactly one) | `KWIKENGAGE_LEAD_TEMPLATE_ID` | {{1}} vendor · {{2}} lead name · {{3}} lead phone · {{4}} city · {{5}} added by |
+| Several leads in one upload | `KWIKENGAGE_BULK_TEMPLATE_ID` | {{1}} vendor · {{2}} number of leads · {{3}} added by |
+
+Missing values are sent as `-` (WhatsApp rejects empty parameters). Duplicates that were skipped don't
+count. Admin-added leads and Dhruva leads send nothing.
+
+The vendor's request only **queues** the messages (`crm_whatsapp_messages`); a background worker sends
+them within `WHATSAPP_WORKER_SECONDS` (default 15). Adding leads never waits for, or fails because of,
+KwikEngage. Network errors, timeouts, 429 and 5xx are retried after 30 s, 2 min, 10 min and 30 min
+(5 attempts); other errors (bad template, number or API key) fail at once. Messages older than 90 days
+are deleted. `WHATSAPP_ALERTS_ENABLED=false` (the default) queues nothing.
+
+Admins: everything. View-only: the GETs. Vendor and Dhruva logins: 403.
+
+| Method & path | What it does |
+|---|---|
+| `GET /whatsapp-alerts/status` | Settings check: `enabled`, `api_key_set` (the key is never returned), template ids, `language`, `phone_format`, `worker_seconds`, `active_recipients`, `pending_messages`, `failed_messages` |
+| `GET /whatsapp-alerts/recipients` | `[{id, name, phone, is_active}]`, by name. `phone` is E.164 (`+919845012345`) |
+| `POST /whatsapp-alerts/recipients` | Body `{name, phone, is_active?}`. Any Indian format or `+<country code>…`. 201; 422 bad number; 409 already on the list |
+| `PATCH /whatsapp-alerts/recipients/{id}` | Only the fields sent. `is_active: false` pauses a number without removing it |
+| `DELETE /whatsapp-alerts/recipients/{id}` | 204. Messages already queued for it are still sent |
+| `GET /whatsapp-alerts/messages` | `?status=pending\|sending\|sent\|failed&page=&page_size=`, newest first. Each item: `id, kind (vendor_lead / vendor_bulk / test), status, recipient_name, to_phone, template_id, parameters, lead_id, lead_count, vendor_id, attempts, next_attempt_at, last_error, provider_status_code, provider_response, provider_message_id, created_at, sent_at` |
+| `POST /whatsapp-alerts/messages/{id}/retry` | Failed messages only (else 409): back to the queue with fresh attempts |
+| `POST /whatsapp-alerts/test` | Body `{recipient_id, template: "lead" \| "bulk"}`. Sends sample values **now** and returns the message (with KwikEngage's answer). Works while alerts are disabled. 400 if the API key or template id is missing |
+
+`sent` means KwikEngage accepted the message (HTTP 2xx), not that WhatsApp delivered it.
+
+Schema: `migrations/2026-11-27_whatsapp_alerts.sql`. Settings: `.env.example`.

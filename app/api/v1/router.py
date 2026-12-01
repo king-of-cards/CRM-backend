@@ -21,6 +21,8 @@ from app.api.v1.endpoints import (
     vendors,
     wedding_leads,
     wedding_plans,
+    whatsapp_alerts,
+    whatsapp_webhook,
     whatsapp_leads,
 )
 
@@ -45,3 +47,5 @@ api_router.include_router(crm_leads.router)
 api_router.include_router(vendor_to_koc.router)
 api_router.include_router(dhruva.router)
 api_router.include_router(koc_to_dhruva.router)  # KOC -> Dhruva
+api_router.include_router(whatsapp_alerts.router)  # WhatsApp alerts (KwikEngage)
+api_router.include_router(whatsapp_webhook.router)  # KwikEngage delivery reports

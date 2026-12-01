@@ -25,6 +25,7 @@ from app.models.vendor_to_koc import (
 from app.services import periods
 from app.services import also_in as also_in_service
 from app.services import notifications
+from app.services import whatsapp_alerts
 from app.services import lead_activity
 from app.core import response_cache
 from app.services.lead_filters import parse_quote
@@ -77,6 +78,17 @@ def _target_vendor(db: DbSession, scope: Viewer) -> Vendor:
 
 def _phone_ok(phone: str | None) -> bool:
     return phone is not None and PHONE_RE.match(phone) is not None
+
+
+def _queue_whatsapp(db: DbSession, vendor: Vendor, leads: list[VendorToKocLead], user: User) -> None:
+    """WhatsApp alert to the recipient list (app/services/whatsapp_alerts.py). It only queues; a
+    failure is logged and never fails adding the leads, which are already saved."""
+    try:
+        whatsapp_alerts.queue_vendor_leads(db, vendor=vendor, leads=leads, actor_user_id=user.id,
+                                           actor_name=user.name)
+    except Exception:
+        db.rollback()
+        logger.exception("Could not queue the WhatsApp alert for vendor %s", vendor.id)
 
 
 # ── Upload preview ─────────────────────────────────────────────────────
@@ -162,6 +174,7 @@ def bulk_create_leads(body: LeadBulkCreate, db: DbSession, scope: VendorLogin):
         except Exception:
             db.rollback()
             logger.exception("Could not create vendor bulk-add notification")
+        _queue_whatsapp(db, vendor, saved, scope.user)
     return {"added": added, "duplicates_skipped": duplicates, "failed": failed, "errors": errors}
 
 
@@ -192,6 +205,12 @@ def create_lead(body: LeadCreate, db: DbSession, scope: VendorLogin):
     except Exception:
         db.rollback()
         logger.exception("Could not create vendor lead notification")
+    #_queue_whatsapp(db, vendor, [crud.get_lead(db, lead_id)[0]], scope.user)
+    try:
+        _queue_whatsapp(db, vendor, [crud.get_lead(db, lead_id)[0]], scope.user)
+    except Exception:
+        db.rollback()
+        logger.exception("Could not load the new lead for the WhatsApp alert")
     return response
 
 
