@@ -293,6 +293,11 @@ The "already with KOC" check (new Vendor → KOC / Dhruva → KOC leads whose ph
 saved), the Kwik sync and the admin API are described in `docs/API_REFERENCE.md` §21; tables:
 `migrations/2026-12-03_already_with_koc.sql`.
 
+Spin partner rules (e.g. Kraftyz for gift leads) and vendor service conditions are edited by admins in
+the CRM (`/api/v1/assignment-rules`, `docs/API_REFERENCE.md` §22; tables and seed:
+`migrations/2026-12-03_assignment_rules.sql`). `WEDDING_GIFTS_VENDOR_NAME`, `WEDDING_GIFTS_FROM` and
+`SPIN_VENDOR_SERVICES` are only the fallback while those tables have no rows.
+
 **Rules for `.env`:**
 - No spaces around `=`.
 - No trailing spaces after values.

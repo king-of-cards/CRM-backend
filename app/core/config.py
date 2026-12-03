@@ -91,25 +91,25 @@ class Settings(BaseSettings):
     # Frontend origins allowed to call the API (CORS) and to use the refresh cookie (CSRF check)
     CORS_ORIGINS: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
 
-    # Spin gift leads (Other wedding services names "Wedding Gifts & Return Gifts") go automatically to
-    # the active vendor with this name (case-insensitive exact match); none or inactive: unassigned
-    # until it exists (see app/services/lead_crm.py)
+    # FALLBACK ONLY, while the crm_partner_rules table has no rows (admins now edit the partner rules:
+    # /api/v1/assignment-rules, app/services/assignment_rules.py): spin gift leads (Other wedding
+    # services names "Wedding Gifts & Return Gifts") also go to the active vendor with this name
+    # (case-insensitive exact match)
     WEDDING_GIFTS_VENDOR_NAME: str = Field(default="Kraftyz", min_length=1, max_length=100)
     # Spin cut-off (an India date, YYYY-MM-DD): workflow spin rows created before it are hidden from
     # spin everywhere; CRM-uploaded spin leads are always shown (see spin_leads.spin_filter)
     SPIN_LIVE_FROM: date = date(2026, 11, 21)
-    # Spin gift leads received on or after this moment (India time, YYYY-MM-DDTHH:MM:SS) also go to the
-    # gifts vendor (an extra vendor next to the branch / area one); older gift leads don't
+    # FALLBACK ONLY (as WEDDING_GIFTS_VENDOR_NAME): spin gift leads received on or after this moment
+    # (India time, YYYY-MM-DDTHH:MM:SS) also go to the gifts vendor; older gift leads don't
     WEDDING_GIFTS_FROM: datetime = datetime(2026, 11, 21, 0, 0, 0)
-    # Spin leads go AUTOMATICALLY (branch / area rules) to a vendor named here only when the lead's
-    # Other wedding services name one of its services (case-insensitive, whole words, e.g. "photography"
-    # matches "Photography & Videography"); otherwise the lead gets no automatic vendor. Vendors not
-    # named here: no condition. Manual assignments are never affected. JSON in .env, e.g.
-    # SPIN_VENDOR_SERVICES={"Phodeo": ["photography", "videography"], "RJ": ["photography", "not interested"]}
     # Cached answers are kept until their data changes (app/core/data_version.py); the data version
     # itself is re-read at most this often (seconds; 0 = on every request). The app's own changes
     # reset it at once.
     DATA_VERSION_REUSE_SECONDS: float = 3
+    # FALLBACK ONLY, while the crm_vendor_service_conditions table has no rows (admins now edit the
+    # conditions: /api/v1/assignment-rules): spin leads go AUTOMATICALLY to a vendor named here only when
+    # the lead's Other wedding services name one of its services (case-insensitive, whole words, e.g.
+    # "photography" matches "Photography & Videography"). Vendors not named: no condition. JSON in .env.
     SPIN_VENDOR_SERVICES: dict[str, list[str]] = {
         "Phodeo": ["photography", "videography"],
         "OHP": ["photography", "videography"],

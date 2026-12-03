@@ -999,8 +999,8 @@ def merged_page(db, start: int, length: int, search, sort, order, branch, filter
     def branch_of(item):
         return branches.get(str(item.get(branch_key))) if branch_key and item.get(branch_key) is not None else None
 
-    # Gift leads also go to the gifts partner (lead_crm.PARTNER_RULES): CRM leads from their details,
-    # workflow rows from their otherWeddingServices field; received = created_at
+    # is_gift is shown on the lead; the partner rules (app/services/assignment_rules.py) match the
+    # services below (CRM leads: their details; workflow rows: otherWeddingServices); received = created_at
     gift_keys = {lead.lead_key for lead in added_page if is_gift_details(lead.additional_details)}
     services_key = next((c["name"] for c in data["columns"] if _norm_name(c["name"]) == _norm_name(GIFT_KEY)), None)
 
@@ -1009,7 +1009,7 @@ def merged_page(db, start: int, length: int, search, sort, order, branch, filter
             return True
         return item.get("origin") == "workflow" and bool(services_key) and is_gift(item.get(services_key))
 
-    # The service rule (lead_crm.services_allow): the lead's otherWeddingServices value
+    # Partner rules and service conditions (assignment_rules): the lead's otherWeddingServices value
     added_services = {lead.lead_key: crm_spin_leads.services_of(lead) for lead in added_page}
 
     def services_of(item) -> str | None:

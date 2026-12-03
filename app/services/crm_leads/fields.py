@@ -100,7 +100,8 @@ FIELDS: dict[str, list[FieldDef]] = {
         FieldDef("serviceQuantity", "Service quantity", "int", detail=True),
         FieldDef("otherWeddingServices", "Other wedding services", max_length=500, detail=True,
                  help='E.g. "Photography & Videography, Wedding Gifts & Return Gifts". Leads naming '
-                      '"Wedding Gifts & Return Gifts" go to the gifts vendor (Kraftyz) when Assigned to is Automatic.'),
+                      '"Wedding Gifts & Return Gifts" also go to Kraftyz when Assigned to is Automatic (partner rules, '
+                      'set by admins under Assignment rules).'),
     ],
     "whatsapp": [
         FieldDef("phone", "Lead", "phone", True, 32,

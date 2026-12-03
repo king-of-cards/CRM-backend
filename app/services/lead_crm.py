@@ -11,12 +11,13 @@ Who has a lead (vendor_set):
        sheet     – the sheet's "leads shared" column names a vendor
        branch    – spin leads: the vendor set on the lead's branch (store)
        suggested – the vendors' area rules (pincode / city), see Vendor
-     spin only – the service rule: the automatic vendor is kept only when the lead's Other wedding
-     services name one of the vendor's services (settings.SPIN_VENDOR_SERVICES: Phodeo / OHP:
-     photography, videography; RJ: those or "Not Interested"); otherwise the lead gets no automatic
-     vendor (no falling through to the next rule). Manual vendors are never checked.
-  2. plus every partner rule that matches (PARTNER_RULES; first: the gifts vendor, Kraftyz, for spin
-     gift leads received on or after WEDDING_GIFTS_FROM) – "partner"; never replacing anyone
+     spin only – the service condition: the automatic vendor is kept only when the lead's Other
+     wedding services name one of the vendor's keywords (crm_vendor_service_conditions, edited by admins;
+     app/services/assignment_rules.py); otherwise the lead gets no automatic vendor (no falling through
+     to the next rule). Manual vendors are never checked.
+  2. spin only – plus every partner rule that matches (crm_partner_rules: keyword in the Other wedding
+     services, received date in the rule's dates; e.g. Kraftyz for "Wedding Gifts & Return Gifts") –
+     "partner"; never replacing anyone
   3. minus the vendors removed by hand (crm_lead_assignments "removed": removing sticks).
 Only active vendors come from rules; a vendor added by hand that was later deactivated keeps its name.
 
@@ -47,12 +48,13 @@ from app.models.vendor import Vendor
 SOURCES = ("spin", "whatsapp", "wedding", "wedding_planner")
 # Sources whose leads are never assigned to a vendor (no rules, no default vendor)
 UNASSIGNED_SOURCES = ("koc_to_dhruva",)
-# Sources whose gift leads go to the gifts vendor
+# Sources whose gift leads go to the gifts vendor (the settings fallback of the partner rules)
 GIFT_SOURCES = ("spin",)
 
 
 def gift_vendor_name() -> str | None:
-    """The vendor spin gift leads go to (WEDDING_GIFTS_VENDOR_NAME, read on every call), or None."""
+    """The vendor spin gift leads go to while crm_partner_rules has no rows (WEDDING_GIFTS_VENDOR_NAME,
+    read on every call), or None."""
     from app.core.config import settings
 
     return (settings.WEDDING_GIFTS_VENDOR_NAME or "").strip() or None
@@ -259,8 +261,9 @@ SERVICE_RULE_SOURCES = ("spin",)
 
 
 def vendor_services(vendor_name: str) -> list[str] | None:
-    """The services (settings.SPIN_VENDOR_SERVICES, read on every call; names match any case) a
-    vendor gets spin leads for automatically, or None: no condition (vendor not in the setting)."""
+    """The settings fallback (used while crm_vendor_service_conditions has no rows): the services
+    (settings.SPIN_VENDOR_SERVICES, read on every call; names match any case) a vendor gets spin leads
+    for automatically, or None: no condition (vendor not in the setting)."""
     from app.core.config import settings
 
     wanted = vendor_name.strip().casefold()
@@ -278,23 +281,13 @@ def services_allow(vendor_name: str, services: str | None) -> bool:
     allowed = vendor_services(vendor_name)
     if allowed is None:
         return True
-    from app.api.v1.endpoints.spin_leads import split_services
+    from app.services.assignment_rules import terms_allow
 
-    parts = [_norm_text(p) for p in split_services(services)]
-    terms = [_norm_text(t) for t in allowed if str(t or "").strip()]
-    return any(t.strip() and t in p for p in parts for t in terms)
-
-
-@dataclass(frozen=True)
-class PartnerRule:
-    name: str
-    sources: tuple[str, ...]
-    vendor_name: Callable[[], str | None]       # the vendor, by name (active vendors only)
-    applies: Callable[[LeadFacts], bool]
+    return terms_allow(allowed, services)
 
 
 def gifts_from_utc() -> datetime:
-    """WEDDING_GIFTS_FROM (India time) as naive UTC."""
+    """WEDDING_GIFTS_FROM (India time) as naive UTC (the partner rules' settings fallback)."""
     from datetime import timedelta
 
     from app.core.config import settings
@@ -303,16 +296,6 @@ def gifts_from_utc() -> datetime:
     if value.tzinfo is not None:
         return value.astimezone(timezone.utc).replace(tzinfo=None)
     return value - timedelta(hours=5, minutes=30)
-
-
-def _gift_rule(facts: LeadFacts) -> bool:
-    return facts.gift and facts.received is not None and facts.received >= gifts_from_utc()
-
-
-# Add a rule here to give more partners their leads (each one is an extra vendor, never a replacement)
-PARTNER_RULES: list[PartnerRule] = [
-    PartnerRule("wedding_gifts", GIFT_SOURCES, gift_vendor_name, _gift_rule),
-]
 
 
 def _naive_utc(value: Any) -> datetime | None:
@@ -331,8 +314,12 @@ class Book:
         from app.models.hot_lead import CrmHotLead
         from app.models.lead_assignment import LeadAssignment
 
+        from app.services import assignment_rules
+
         self.source = source
         self.active, self.by_id = vendor_snapshot(session)
+        # Partner rules and service conditions (spin): admins edit them (assignment_rules)
+        self.rules = assignment_rules.rules(session) if source in assignment_rules.PARTNER_SOURCES else None
         wanted = None if keys is None else sorted({str(k) for k in keys})
         self.copies: dict[str, dict[int, LeadMeta]] = {}
         self.assigned: dict[str, list[LeadAssignment]] = {}
@@ -391,15 +378,14 @@ class Book:
         out: list[tuple[Vendor, str]] = [(v, "manual") for v in added]
         if not out:
             vendor, how = self.main_vendor(facts)
-            # Service rule: a spin lead whose services the automatic vendor doesn't take gets no
+            # Service condition: a spin lead whose services the automatic vendor doesn't take gets no
             # automatic vendor (no falling through to the next rule)
-            if vendor is not None and (self.source not in SERVICE_RULE_SOURCES
-                                       or services_allow(vendor.name, facts.services)):
+            if vendor is not None and (self.source not in SERVICE_RULE_SOURCES or self.rules is None
+                                       or self.rules.allows(vendor, facts.services)):
                 out.append((vendor, how))
-        for rule in PARTNER_RULES:
-            if self.source in rule.sources and rule.applies(facts):
-                vendor = vendor_by_name(self.active, rule.vendor_name())
-                if vendor is not None and all(v.id != vendor.id for v, _ in out):
+        if self.rules is not None:                        # partner rules (spin)
+            for vendor in self.rules.partner_vendors(facts.services, facts.received, self.active, self.by_id):
+                if all(v.id != vendor.id for v, _ in out):
                     out.append((vendor, "partner"))
         return [(v, how) for v, how in out if v.id not in removed]
 

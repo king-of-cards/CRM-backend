@@ -184,7 +184,8 @@ def import_rows_into(db, source: str, rows: list, user) -> dict:
         if source == KOC:                       # never assigned: only the section's CRM details
             service.save_koc_crm(db, result["lead_key"], c.values, user.id, out=crm_rows)   # never a Spin lead
         else:
-            # Empty Assigned to: unassigned. "Automatic" on a spin gift lead: the gifts vendor (Kraftyz)
+            # Empty Assigned to: unassigned. "Automatic": the automatic vendor plus, on spin, the partner rules
+            # (app/services/assignment_rules.py, e.g. Kraftyz for gift leads)
             # Several vendors ("Phodeo, Kraftyz"): each gets the lead; the CRM values go to the first one's copy
             if service.save_assignment(db, source, result["lead_key"], c.assignment, user.id,
                                        empty_means_unassigned=True,

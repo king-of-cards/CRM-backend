@@ -184,8 +184,8 @@ def update_vendor(vendor_id: int, body: VendorPatch, _: AdminUser, db: DbSession
 def _spin_rows(db: Session) -> list[tuple]:
     """(lead id, location, pincode, None, branch vendor id, is_gift, received, services) for every lead in spin:
     the live workflow rows (spin_leads.spin_filter) and the CRM's own (crm-<id>, any date, archived
-    ones left out). is_gift + received: the gifts partner rule (lead_crm.PARTNER_RULES); services (the
-    otherWeddingServices value): the service rule (lead_crm.services_allow). Loaded once per GET request."""
+    ones left out). services (the otherWeddingServices value) + received: the partner rules and service
+    conditions (app/services/assignment_rules.py). Loaded once per GET request."""
     from app.core import request_memo
 
     return list(request_memo.get(("vendors._spin_rows", db), lambda: _load_spin_rows(db)))

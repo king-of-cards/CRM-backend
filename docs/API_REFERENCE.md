@@ -38,6 +38,7 @@ per-vendor access rules, and the CRM details endpoint `PUT /leads/{source}/{lead
 19. [Several vendors per lead](#19-several-vendors-per-lead)
 20. [WhatsApp alerts (KwikEngage)](#20-whatsapp-alerts-kwikengage)
 21. [Already with KOC (upload check)](#21-already-with-koc-upload-check)
+22. [Spin assignment rules](#22-spin-assignment-rules)
 
 ---
 
@@ -178,8 +179,8 @@ Export columns that are shown but never read back are listed under each source a
 | `assigned_to` | Assigned to | assigned | | assigned to, vendor |
 | `created_at` | Created | datetime | | created at |
 
-Other wedding services naming `Wedding Gifts & Return Gifts` makes a gift lead (received on or after
-`WEDDING_GIFTS_FROM`: Kraftyz as an extra vendor, see [section 17](#17-spin-cut-off-gift-leads-and-history-upload)).
+Other wedding services naming `Wedding Gifts & Return Gifts` makes a gift lead (Kraftyz as an extra
+vendor by the partner rules, see [section 22](#22-spin-assignment-rules)).
 Assigned to accepts several vendors, comma-separated ([section 19](#19-several-vendors-per-lead)).
 Read-only: Branch code, Quoted date. Uploads only: Update, Quoted amount, Conversion amount (see below).
 Extra columns: Pincode (`pincode`), Lead occasion (`occasion`), Bride/Groom name, Bride/Groom
@@ -1795,12 +1796,12 @@ The separate `wedding_gifts` source is gone (`/wedding-gifts-leads`, `/crm-leads
 `/leads/wedding_gifts/*` and `sources=wedding_gifts` answer 404 / 422 / 400). A **gift lead** is a
 spin lead whose Other wedding services (`otherWeddingServices`) contains
 `Wedding Gifts & Return Gifts` (case-insensitive, also inside a comma-separated combination). It is
-listed, counted and exported as Spin. Gift leads **received on or after `WEDDING_GIFTS_FROM`**
-(`.env`, India time `YYYY-MM-DDTHH:MM:SS`, default `2026-11-21T00:00:00`; received = the workflow
-`created_at`, or the upload's Created) **also** go to the active vendor named
-`WEDDING_GIFTS_VENDOR_NAME` (default `Kraftyz`, any case) as an extra vendor next to their branch /
-area / manual vendor (`vendor_source: "partner"`, chip "Kraftyz · auto"); Kraftyz never replaces
-anyone. Older gift leads get no automatic Kraftyz (the leads in Kraftyz's own sheet get it from the
+listed, counted and exported as Spin. Gift leads **received on or after 2026-11-21 00:00 India time**
+(received = the workflow `created_at`, or the upload's Created) **also** go to Kraftyz as an extra
+vendor next to their branch / area / manual vendor (`vendor_source: "partner"`, chip "Kraftyz · auto");
+Kraftyz never replaces anyone. Since 2026-12-03 this is a **partner rule** admins edit
+([section 22](#22-spin-assignment-rules)); the settings `WEDDING_GIFTS_VENDOR_NAME` / `WEDDING_GIFTS_FROM`
+apply only while `crm_partner_rules` has no rows. Older gift leads get no automatic Kraftyz (the leads in Kraftyz's own sheet get it from the
 migration, [section 19](#19-several-vendors-per-lead)). "Unassigned" leads get nobody, Kraftyz
 included; removing Kraftyz from a lead sticks. No such vendor (or inactive): no partner.
 
@@ -1815,8 +1816,8 @@ there were none (the old migration was never applied, and it was deleted).
   CRM spin lead (archived too) is still `existing_added`. Other sources' uploads no longer report
   `other_source: spin` for hidden rows.
 - **Assigned to:** a vendor name → that vendor (manual); several, comma-separated (`RJ, Kraftyz`)
-  → each of them; `Automatic` → the branch / area rules (plus Kraftyz for gift leads received on or
-  after `WEDDING_GIFTS_FROM`); empty or `Unassigned` → unassigned.
+  → each of them; `Automatic` → the branch / area rules (plus the partner rules, e.g. Kraftyz for gift
+  leads, [section 22](#22-spin-assignment-rules)); empty or `Unassigned` → unassigned.
 - **Columns:** the template and the export gain **Other wedding services** and **Quantity
   required** (after Budget); both are stored with the lead (`additional_details`), so an exported
   file uploads back. Budget is the estimated budget per card (`Estimated budget per card` is
@@ -2122,19 +2123,21 @@ notes, hot star and activity entries. KOC → Dhruva is unchanged (one row, neve
 2. **Main vendor(s):** the manual vendors if the lead has any (they replace the automatic one);
    otherwise the automatic one (sheet → branch → area rules). **Spin only, the service rule:** the
    automatic vendor is kept only when the lead's Other wedding services name one of that vendor's
-   services (see below); otherwise the lead gets **no** automatic vendor (it does not fall through to
+   keywords (see below); otherwise the lead gets **no** automatic vendor (it does not fall through to
    the next rule or to the fallback vendor).
-3. **Plus partner rules:** Kraftyz for spin gift leads received on or after `WEDDING_GIFTS_FROM`
-   ([section 17](#gift-leads-back-in-spin)). Added, never replacing.
+3. **Plus partner rules (spin):** every active vendor whose rule's keyword is in the lead's Other
+   wedding services and whose dates contain the lead's received date, e.g. Kraftyz for gift leads
+   ([section 22](#22-spin-assignment-rules)). Added, never replacing.
 4. **Minus removed vendors:** a vendor an admin removed never comes back from a rule.
 
 Only active vendors are chosen by rules or can be added. A manual vendor later deactivated keeps
 the lead (and its name).
 
-#### Spin service rule (`SPIN_VENDOR_SERVICES`)
+#### Spin service rule
 
 Which spin leads a vendor gets **automatically** (by branch or area rules), by the lead's
-`otherWeddingServices`. Default:
+`otherWeddingServices`. Since 2026-12-03 admins edit these **service conditions**
+([section 22](#22-spin-assignment-rules)); seeded with:
 
 | Vendor | Gets a spin lead automatically when Other wedding services names |
 |---|---|
@@ -2145,12 +2148,11 @@ Which spin leads a vendor gets **automatically** (by branch or area rules), by t
 - Matching: case-insensitive, whole words, against each comma-separated service: `photography`
   matches `Photography & Videography`; `not interested` matches `Not Interested`. Other services
   (gifts, decor, makeup…) alone don't match. A lead with several services matches if any one does.
-- A setting, in `.env` as JSON (vendor names any case), e.g.
-  `SPIN_VENDOR_SERVICES={"Phodeo": ["photography", "videography"], "OHP": ["photography", "videography"], "RJ": ["photography", "videography", "not interested"]}`.
-  A vendor not named has no condition (e.g. Kraftyz); an empty list means it never gets spin leads
-  automatically; `{}` switches the rule off.
+- Stored in `crm_vendor_service_conditions` (one row per vendor). A vendor without a condition has
+  none (e.g. Kraftyz); an empty list means it never gets spin leads automatically. The `.env` setting
+  `SPIN_VENDOR_SERVICES` (JSON, vendor names any case) is only the fallback while that table has no rows.
 - Not affected: manual vendors (`vendor_id` / `vendor_ids`, uploads naming a vendor), removed vendors,
-  Unassigned, the Kraftyz gifts partner rule, and the other sources (whatsapp, wedding, wedding planner).
+  Unassigned, the partner rules (e.g. Kraftyz), and the other sources (whatsapp, wedding, wedding planner).
 - Computed when read (nothing is stored), so it applies to every spin lead at once, old and new: the
   list, vendor visibility, `GET /leads/spin/{key}/crm`, stats, `/vendors/stats` and exports agree. A
   vendor's copy of the CRM details stays in `crm_lead_meta` if a lead stops being assigned to it, and
@@ -2422,3 +2424,127 @@ Admins and view-only logins; vendor and Dhruva logins: 403.
   is older than `KWIK_STALE_MINUTES` (60); Kwik matches are then based on older data.
 
 Schema: `migrations/2026-12-03_already_with_koc.sql`. Settings: `.env.example`.
+
+---
+
+## 22. Spin assignment rules
+
+Admins edit two kinds of rules for **spin** leads in the CRM (they replace the `.env` settings
+`WEDDING_GIFTS_VENDOR_NAME` / `WEDDING_GIFTS_FROM` and `SPIN_VENDOR_SERVICES`):
+
+- **Partner rules** (`crm_partner_rules`): a spin lead whose Other wedding services
+  (`otherWeddingServices`) contains the rule's **keyword** (any case, anywhere in the text) and whose
+  **received date** (workflow `created_at`, or the upload's Created) is in the rule's dates also goes
+  to the rule's vendor, **next to** its main vendor (`vendor_source: "partner"`). `active_from` is
+  included, `active_to` excluded, `active_to: null` = no end. A lead without a received date gets no
+  partner. Only active vendors; a vendor matched by several rules is added once. Partners are not
+  checked against service conditions.
+- **Service conditions** (`crm_vendor_service_conditions`): a vendor with a condition gets spin leads
+  **automatically** (branch / area rules) only when one of the lead's services names one of its
+  keywords (any case, whole words: `photography` matches `Photography & Videography`). `[]` = never
+  automatically. No condition = every spin lead its rules give it. Otherwise the lead gets **no**
+  automatic vendor (no fall-through), as described in [section 19](#spin-service-rule).
+
+Manual choices still win ([section 19](#who-has-a-lead)): manual vendors replace the automatic one but
+partners are still added; a vendor removed from a lead never comes back from a rule; Unassigned leads
+get nobody. Other sources (whatsapp, wedding, wedding planner) are unaffected.
+
+**Applies at once:** nothing is stored per lead; every change clears the caches, so the spin list,
+vendor visibility, `GET /leads/spin/{key}/crm`, stats and exports show it on the next request (other
+server processes within `DATA_VERSION_REUSE_SECONDS`). Old and new leads alike: ending a rule keeps it
+for leads received before the end; to take a partner off older leads, edit the rule's dates.
+
+**Fallback:** while a table has **no rows at all**, the old settings apply (`fallback: true` in
+`GET /assignment-rules`). The first change to an empty table first copies its settings into rows
+(logged with `"copied_from_settings": true`), so that change alters only what it names. Ended rules
+and removed conditions keep their rows, so the settings never come back.
+Migration `migrations/2026-12-03_assignment_rules.sql` creates the tables and seeds today's behaviour:
+Kraftyz for `Wedding Gifts & Return Gifts` from 2026-11-21 00:00 India time, open-ended; Phodeo / OHP:
+`photography`, `videography`; RJ: those and `not interested`. Checked on production data (2026-12-03):
+all 2,123 spin leads get the same vendors as with the settings.
+
+**Who:** admins read and change; view-only logins read (writes: 403); vendor and Dhruva logins: 403.
+
+**Times:** India time. Send `"2026-11-21T00:00"` (no offset = India time; an offset such as `Z` is
+respected); answers give `"2026-11-21T00:00:00+05:30"`. Stored as UTC.
+
+### Endpoints (prefix `/api/v1/assignment-rules`)
+
+| Method | Path | Who | What |
+|---|---|---|---|
+| GET | `` | admin, view-only | everything: `{partner_rules, service_conditions, fallback: {partner_rules, service_conditions}}` |
+| GET | `/vendors/{vendor_id}` | admin, view-only | the same, for one vendor (404: unknown vendor) |
+| GET | `/partner-rules?vendor_id=&status=all\|active\|upcoming\|ended` | admin, view-only | partner rules, by keyword, vendor and start |
+| POST | `/partner-rules` | admin | create (201) |
+| PATCH | `/partner-rules/{id}` | admin | change the fields sent |
+| POST | `/partner-rules/{id}/end` | admin | end now |
+| GET | `/service-conditions` | admin, view-only | every vendor's condition |
+| PUT | `/service-conditions/{vendor_id}` | admin | set one vendor's keywords |
+| DELETE | `/service-conditions/{vendor_id}` | admin | remove one vendor's condition |
+| PUT | `/service-conditions` | admin | several vendors at once, all or nothing |
+| GET | `/log?page=&page_size=&kind=&vendor_id=` | admin, view-only | the change log, newest first |
+
+#### Partner rules
+
+```json
+// POST /partner-rules   (unknown fields: 422)
+{"keyword": "Wedding Gifts & Return Gifts", "vendor_id": 5,
+ "active_from": "2026-11-21T00:00",          // optional, default: now
+ "active_to": null}                           // optional, null = no end
+
+// answer (also each item of GET /partner-rules)
+{"id": 1, "keyword": "Wedding Gifts & Return Gifts", "vendor_id": 5, "vendor_name": "Kraftyz",
+ "vendor_is_active": true, "active_from": "2026-11-21T00:00:00+05:30", "active_to": null,
+ "status": "active",                          // upcoming | active | ended
+ "created_by": 1, "created_at": "...+05:30", "updated_by": 1, "updated_at": "...+05:30"}
+```
+
+- The vendor is chosen by id and must be **active** (422 otherwise). Keyword: 1–200 characters,
+  spaces collapsed. `active_to` must be after `active_from` (422).
+- **Overlaps:** 409 when another rule for the same keyword (any case and spacing) and the same vendor
+  has dates that overlap (back-to-back is fine: one's `active_to` = the next one's `active_from`).
+- `PATCH`: send any of `keyword`, `vendor_id`, `active_from`, `active_to` (`active_to: null` = no end);
+  `{}` or `null` for the other three: 422. Same checks as create; 404: unknown rule.
+- `POST /{id}/end`: `active_to` = now; a rule that hasn't started yet gets `active_to = active_from`, so
+  it never applies. 409 when it has already ended. Rules are never deleted.
+- `status`: `ended` when `active_to` has passed (or equals `active_from`), `upcoming` before
+  `active_from`, otherwise `active`.
+
+#### Service conditions
+
+```json
+// GET /service-conditions: every vendor
+[{"vendor_id": 2, "vendor_name": "Phodeo", "vendor_is_active": true,
+  "keywords": ["photography", "videography"],   // null = no condition
+  "source": "table",                             // "table", "settings" (the fallback) or null
+  "updated_by": 1, "updated_at": "...+05:30"}]
+
+// PUT /service-conditions/2          -> that vendor's item
+{"keywords": ["photography", "videography"]}   // [] = never automatically; at most 50, each 1–100 characters
+
+// PUT /service-conditions            -> the whole list
+{"conditions": [{"vendor_id": 2, "keywords": ["photography"]},
+                {"vendor_id": 3, "keywords": null}]}       // null = remove the condition
+```
+
+- Setting needs an active vendor (422 otherwise; unknown vendor 422). Keywords are trimmed and
+  de-duplicated (any case).
+- `DELETE /service-conditions/{vendor_id}`: no condition any more (the row stays, inactive).
+- Bulk: each vendor at most once (422); if any item is invalid nothing is saved. Vendors not listed are
+  unchanged. Setting the same keywords again is not logged.
+
+#### Change log
+
+```json
+// GET /log?kind=partner_rule&vendor_id=5&page=1&page_size=25   (page_size 10, 25, 50 or 100)
+{"items": [{"id": 7, "kind": "partner_rule",    // partner_rule | service_condition
+            "rule_id": 1, "vendor_id": 5, "vendor_name": "Kraftyz",
+            "action": "updated",                  // created | updated | ended (rules); set | removed (conditions)
+            "before": {"keyword": "...", "vendor_id": 5, "active_from": "...+05:30", "active_to": null},
+            "after":  {"keyword": "...", "vendor_id": 5, "active_from": "...+05:30", "active_to": "...+05:30"},
+            "actor_user_id": 1, "actor_name": "Admin", "created_at": "...+05:30"}],
+ "total": 1, "page": 1, "page_size": 25}
+```
+
+Conditions log `{"keywords": [...]}` (`null` = no condition). Rows seeded by the migration are logged
+with `actor_name: "migration"`.
