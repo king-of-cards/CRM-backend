@@ -57,6 +57,23 @@ class Settings(BaseSettings):
     GOOGLE_SHEET_CACHE_SECONDS: int = 60
     GOOGLE_SHEETS_SYNC_MINUTES: int = 5   # copy sheets into the database this often; 0 = off
 
+    # ── Kwik Engage contacts (app/services/kwik_sync.py) ──
+    # The Kwik Engage campaign sheet (shared as Viewer with the same service account). Only the tab
+    # KWIK_SHEET_TAB is read; it is copied into crm_kwik_contacts (one row per phone, last 10 digits).
+    # Empty KWIK_SHEET_ID = no Kwik sync (the "already with KOC" check then skips Kwik).
+    KWIK_SHEET_ID: str = "1pirWsPwgJX9_GI914Mcbf6favOZ4vIXZK-QJn1lRiTo"
+    KWIK_SHEET_TAB: str = "Sheet1"
+    # Background sync (the only one: uploads never wait for it); 0 = off
+    KWIK_SYNC_MINUTES: int = Field(default=10, ge=0)
+    # GET /already-with-koc/stats flags the Kwik contacts "stale" when the last successful sync is older
+    KWIK_STALE_MINUTES: int = Field(default=60, ge=1)
+    # Statuses (any case) that make a phone "already with KOC"; other rows (failed) are synced but
+    # never block. Comma-separated in .env: KWIK_BLOCKING_STATUSES=accepted,delivered,seen
+    KWIK_BLOCKING_STATUSES: str = "accepted,delivered,seen"
+    # "Already with KOC" stats: new saved leads are counted from this India day (the day the check
+    # went live; older leads were never checked). Set it to the deployment day.
+    ALREADY_WITH_KOC_FROM: date = date(2026, 12, 3)
+
     # Auth. JWT_SECRET_KEY has no default on purpose: the app refuses to start without it.
     JWT_SECRET_KEY: str = Field(min_length=32)
     JWT_ALGORITHM: str = "HS256"
@@ -126,6 +143,10 @@ class Settings(BaseSettings):
         if self.REFRESH_COOKIE_SAMESITE == "none" and not self.REFRESH_COOKIE_SECURE:
             raise ValueError("REFRESH_COOKIE_SAMESITE=none requires REFRESH_COOKIE_SECURE=true")
         return self
+
+    @property
+    def kwik_blocking_statuses(self) -> frozenset[str]:
+        return frozenset(s.strip().lower() for s in self.KWIK_BLOCKING_STATUSES.split(",") if s.strip())
 
     @property
     def sqlalchemy_url(self) -> str:

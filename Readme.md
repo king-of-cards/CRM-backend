@@ -282,6 +282,16 @@ DB_SSL_CA=
 | `DB_NAME` | Yes | `appdb` | Database name (case-sensitive, must already exist) |
 | `DB_SSL_CA` | No | *(empty)* | Path to `global-bundle.pem` to connect over SSL |
 | `DATABASE_URL` | No | *(empty)* | Full connection URL that overrides all `DB_*` values (e.g. `sqlite:///./local.db` for offline testing) |
+| `KWIK_SHEET_ID` | No | the Kwik Engage campaign sheet | Sheet copied into `crm_kwik_contacts` for the "already with KOC" upload check (shared as Viewer with the service account); empty = off |
+| `KWIK_SHEET_TAB` | No | `Sheet1` | The only tab read |
+| `KWIK_SYNC_MINUTES` | No | `10` | Background Kwik sync interval (uploads never wait for it; one process at a time via MySQL `GET_LOCK`); `0` = off |
+| `KWIK_STALE_MINUTES` | No | `60` | `GET /already-with-koc/stats` flags the Kwik data stale after this |
+| `KWIK_BLOCKING_STATUSES` | No | `accepted,delivered,seen` | Kwik statuses that make a phone "already with KOC" (failed never does) |
+| `ALREADY_WITH_KOC_FROM` | No | `2026-12-03` | India day the check went live; the stats count new saved leads from it |
+
+The "already with KOC" check (new Vendor → KOC / Dhruva → KOC leads whose phone KOC already has are not
+saved), the Kwik sync and the admin API are described in `docs/API_REFERENCE.md` §21; tables:
+`migrations/2026-12-03_already_with_koc.sql`.
 
 **Rules for `.env`:**
 - No spaces around `=`.

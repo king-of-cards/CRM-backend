@@ -52,23 +52,23 @@ SAVED = {"name": "Already Saved", "lead_date": date(2026, 1, 7), "city": "Chenna
 
 EXPECTED_PREVIEW = [
     {"row": 2, "name": "Asha Rao", "date": "2026-01-05", "phone": "8095852272", "city": "Bengaluru",
-     "errors": [], "duplicate": False},
+     "errors": [], "duplicate": False, "already_with_koc": False},
     {"row": 3, "name": "Ravi Kumar", "date": "2026-01-13", "phone": "9845012345", "city": "Mysuru",
-     "errors": [], "duplicate": False},
+     "errors": [], "duplicate": False, "already_with_koc": False},
     {"row": 4, "name": "Meena", "date": None, "phone": "9845054321", "city": None,
-     "errors": [], "duplicate": False},
+     "errors": [], "duplicate": False, "already_with_koc": False},
     {"row": 5, "name": "Short Phone", "date": "2026-01-05", "phone": "984501234", "city": "Pune",
      "errors": [{"field": "phone", "message": "Phone must be a 10-digit Indian mobile number "
-                                              "starting with 6, 7, 8 or 9"}], "duplicate": False},
+                                              "starting with 6, 7, 8 or 9"}], "duplicate": False, "already_with_koc": False},
     {"row": 6, "name": "asha  RAO", "date": "2026-01-05", "phone": "8095852272", "city": "bengaluru",
-     "errors": [], "duplicate": True},
+     "errors": [], "duplicate": True, "already_with_koc": False},
     {"row": 7, "name": "Already Saved", "date": "2026-01-07", "phone": "9123456789", "city": "Chennai",
-     "errors": [], "duplicate": True},
+     "errors": [], "duplicate": True, "already_with_koc": False},
     {"row": 8, "name": "Day First", "date": "2026-04-03", "phone": "9876543210", "city": "Goa",
-     "errors": [], "duplicate": False},
+     "errors": [], "duplicate": False, "already_with_koc": False},
     {"row": 10, "name": "Bad Date", "date": "2026/01/05", "phone": "7012345678", "city": "Kochi",
      "errors": [{"field": "date", "message": "Date must be a date, or text like 13-12-2026 or 13 Dec 2026"}],
-     "duplicate": False},
+     "duplicate": False, "already_with_koc": False},
 ]
 
 
@@ -315,7 +315,7 @@ class BulkTests(VendorToKocTestCase):
                          sorted(["9123456789", leads[2]["phone"], leads[3]["phone"]]))
         new = [l for l in saved if l.phone == leads[3]["phone"]][0]
         self.assertEqual((new.source, new.created_by), ("bulk_upload", self.ids["phodeo"]))
-        self.assertEqual(set(body), {"added", "duplicates_skipped", "failed", "errors"})
+        self.assertEqual(set(body), {"added", "duplicates_skipped", "already_with_koc", "failed", "errors"})
 
     def test_vendor_id_from_a_vendor_is_ignored(self):
         body = {"vendor_id": self.other_id, "leads": [{"phone": "9000000001"}]}

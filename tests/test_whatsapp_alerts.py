@@ -103,7 +103,7 @@ class WhatsAppAlertTests(ApiTestBase, unittest.TestCase):
         with mock.patch.object(settings, "WHATSAPP_ALERTS_ENABLED", False):
             self.add_lead()
         with mock.patch.object(settings, "KWIKENGAGE_LEAD_TEMPLATE_ID", ""):
-            self.add_lead(lead=dict(LEAD, phone="9845099999"))
+            self.add_lead(lead=dict(LEAD, phone="9845077777"))
         self.assertEqual(self.messages(), [])
 
     def test_missing_name_becomes_dash(self):

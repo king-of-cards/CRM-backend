@@ -27,6 +27,8 @@ from app.crud import dhruva as crud
 from app.models.dhruva import ADMIN_FIELDS, LEAD_FIELDS, DhruvaBulkCreate, DhruvaLeadCreate, DhruvaLeadUpdate
 from app.models.user import Role
 from app.models.vendor_to_koc import STATUS_LABELS
+from app.models.upload_already_known import ENTRY_BULK, ENTRY_MANUAL, FLOW_DHRUVA
+from app.services import already_with_koc
 from app.services import dhruva_import as parser
 from app.services import also_in as also_in_service
 from app.services import lead_filters, periods
@@ -56,10 +58,18 @@ def viewer_of(user) -> Viewer:
     return Viewer(user, None)
 
 
-def _status_of(lead: parser.CleanLead, duplicate: dict | None) -> str:
+def _status_of(lead: parser.CleanLead, duplicate: dict | None, known: bool = False) -> str:
     if duplicate:
         return "duplicate"
-    return "ok" if lead.ok else "error"
+    if not lead.ok:
+        return "error"
+    return already_with_koc.STATUS if known else "ok"
+
+
+def _known(db, leads: list[parser.CleanLead], duplicates: list[dict | None]) -> dict[str, already_with_koc.Match]:
+    """Already with KOC: the phones of the valid leads that aren't duplicates."""
+    return already_with_koc.check(db, [p for lead, dup in zip(leads, duplicates) if lead.ok and not dup
+                                       for p in lead.phones])
 
 
 def _check(db, leads: list[parser.CleanLead]) -> list[dict | None]:
@@ -154,7 +164,8 @@ def upload_preview(
     file: UploadFile = File(..., description=".xlsx or .csv, at most 5 MB and 5,000 rows"),
     sheet_name: str | None = Form(None, description='.xlsx only; default the sheet "Leads", else the first'),
 ):
-    """Reads and checks the file; saves nothing. Each row: status ok / error / duplicate, flags
+    """Reads and checks the file; saves nothing. Each row: status ok / error / duplicate /
+    already_with_koc (KOC already has one of its phones; where is not said), flags
     (no_phone), the cleaned values to send to POST /leads/bulk, the errors and the duplicate
     (in_file: an earlier row; existing: a saved lead). Dhruva logins: the KOC (admin-only) columns
     aren't read; they are listed in ignored_columns and admin_only_columns, and values has the lead
@@ -173,17 +184,19 @@ def upload_preview(
     keys = None if len(fields) == len(parser.FIELDS) else set(fields)
     leads = [parser.clean_lead(raw, keys) for _, raw in data.rows]
     duplicates = _check(db, leads)
-    rows, counts = [], {"total": len(leads), "valid": 0, "needs_fixing": 0, "duplicates": 0, "no_phone": 0,
-                        "duplicates_by_reason": dict.fromkeys(crud.DUPLICATE_REASONS, 0)}
+    known = _known(db, leads, duplicates)
+    rows, counts = [], {"total": len(leads), "valid": 0, "needs_fixing": 0, "duplicates": 0, "already_with_koc": 0,
+                        "no_phone": 0, "duplicates_by_reason": dict.fromkeys(crud.DUPLICATE_REASONS, 0)}
     for (row_number, raw), lead, dup in zip(data.rows, leads, duplicates):
-        status_ = _status_of(lead, dup)
+        status_ = _status_of(lead, dup, already_with_koc.match_for(known, lead.phones) is not None)
         values = {k: v for k, v in lead.values().items() if k in fields}
         for problem in lead.errors:          # send back what was written, so the bulk save rejects it again
             if problem["field"] in raw:
                 values[problem["field"]] = parser.as_text(raw[problem["field"]]).strip() or None
         if dup and dup["reason"] == "in_file":
             dup = {"reason": "in_file", "duplicate_of_row": data.rows[dup["row_index"]][0]}
-        counts[{"ok": "valid", "error": "needs_fixing", "duplicate": "duplicates"}[status_]] += 1
+        counts[{"ok": "valid", "error": "needs_fixing", "duplicate": "duplicates",
+                already_with_koc.STATUS: "already_with_koc"}[status_]] += 1
         if dup:
             counts["duplicates_by_reason"][dup["reason"]] += 1
         counts["no_phone"] += lead.no_phone and not any(e["field"] == "phones" for e in lead.errors)
@@ -197,8 +210,9 @@ def upload_preview(
 @router.post("/leads/bulk")
 def bulk_create(body: DhruvaBulkCreate, db: DbSession, user: DhruvaUploader):
     """Admins and Dhruva logins (created_by = the login). Checks every lead again (whatever the preview
-    said), saves the valid ones (sent_at = now), skips duplicates. Returns {added, duplicates_skipped,
-    failed, errors: [{index, field, message}], ids}. Dhruva logins: 403 when any lead sets a KOC
+    said), saves the valid ones (sent_at = now), skips duplicates and leads already with KOC (recorded
+    for admins). Returns {added, duplicates_skipped, already_with_koc, failed, errors: [{index, field,
+    message}], ids}. Dhruva logins: 403 when any lead sets a KOC
     (admin-only) field; only the lead fields are read."""
     fields = _upload_fields(user)
     keys = None
@@ -209,24 +223,29 @@ def bulk_create(body: DhruvaBulkCreate, db: DbSession, user: DhruvaUploader):
         keys = set(fields)
     leads = [parser.clean_lead(item.model_dump(), keys) for item in body.leads]
     duplicates = _check(db, leads)
+    known = _known(db, leads, duplicates)
     added, skipped, failed, errors = 0, 0, 0, []
-    to_save = []
+    to_save, blocked = [], []
     for index, (lead, dup) in enumerate(zip(leads, duplicates)):
+        match = already_with_koc.match_for(known, lead.phones)
         if dup:
             skipped += 1
         elif not lead.ok:
             failed += 1
             errors += [{"index": index, **e} for e in lead.errors]
+        elif match is not None:
+            blocked.append((lead.name, body.leads[index].model_dump(mode="json", exclude_unset=True), match))
         else:
             to_save.append(lead)
             added += 1
+    already_with_koc.record(db, user_id=user.id, flow=FLOW_DHRUVA, vendor_id=None, entry=ENTRY_BULK, items=blocked)
     saved = [(row.id, row.name) for row in crud.create_many(db, to_save, SOURCE_BULK, user.id)]
     db.commit()                               # one transaction; ids and names read before it (no refreshes)
     lead_activity.log_actions(db, [{"source": "dhruva", "lead_key": str(i), "action": "created", "field": "lead",
                                     "old": None, "new": name} for i, name in saved],
                               actor_user_id=user.id, actor_name=user.name, actor_role=user.role)
-    return {"added": added, "duplicates_skipped": skipped, "failed": failed, "errors": errors,
-            "ids": [i for i, _ in saved]}
+    return {"added": added, "duplicates_skipped": skipped, "already_with_koc": len(blocked), "failed": failed,
+            "errors": errors, "ids": [i for i, _ in saved]}
 
 
 # ── Single add ─────────────────────────────────────────────────────────
@@ -234,7 +253,8 @@ def bulk_create(body: DhruvaBulkCreate, db: DbSession, user: DhruvaUploader):
 def create_lead(body: DhruvaLeadCreate, db: DbSession, user: DhruvaSectionUser):
     """One lead (sent_at = now). Dhruva logins send the lead fields; admins may also send the KOC
     fields (Dhruva logins: 403). 422 with field errors; 409 if it's a duplicate (send
-    allow_duplicate: true to save anyway)."""
+    allow_duplicate: true to save anyway); 409 with detail.code already_with_koc when KOC already has
+    one of its phones (allow_duplicate doesn't change that; not saved, recorded for admins)."""
     sent = body.model_fields_set - {"allow_duplicate"}
     admin_sent = sorted(sent & set(ADMIN_FIELDS))
     if admin_sent and not is_admin(user):
@@ -245,6 +265,13 @@ def create_lead(body: DhruvaLeadCreate, db: DbSession, user: DhruvaSectionUser):
     dup = crud.check_duplicates(db, [lead])[0]
     if dup and not body.allow_duplicate:
         raise HTTPException(status.HTTP_409_CONFLICT, {"message": "This lead already exists.", "duplicate": dup})
+    match = already_with_koc.match_for(already_with_koc.check(db, lead.phones), lead.phones)
+    if match is not None:
+        already_with_koc.record(db, user_id=user.id, flow=FLOW_DHRUVA, vendor_id=None, entry=ENTRY_MANUAL,
+                                items=[(lead.name, body.model_dump(mode="json", exclude_unset=True,
+                                                                   exclude={"allow_duplicate"}), match)])
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            {"code": already_with_koc.STATUS, "message": already_with_koc.MESSAGE})
     row = crud.create(db, lead, SOURCE_MANUAL, user.id)
     _log_created(db, row, user)
     return _serialize_lead(db, crud.get(db, row.id), user)

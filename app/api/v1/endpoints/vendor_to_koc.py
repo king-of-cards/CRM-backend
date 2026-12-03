@@ -17,12 +17,14 @@ from app.api.deps import AdminUser, DbSession, LeadViewer, NotDhruvaUser, Option
 from app.crud import vendor_to_koc as crud
 from app.services import vendor_lead_export as lead_export
 from app.models.user import Role, User
+from app.models.upload_already_known import ENTRY_BULK, ENTRY_MANUAL, FLOW_VTK
 from app.models.vendor import Vendor
 from app.models.vendor_to_koc import (
     LeadBulkCreate, LeadCreate, LeadUpdate, UpdateStatus, VendorCreate, VendorRead, VendorUpdate, VendorUserLink,
     VendorToKocLead,
 )
 from app.services import periods
+from app.services import already_with_koc
 from app.services import also_in as also_in_service
 from app.services import notifications
 from app.services import whatsapp_alerts
@@ -56,6 +58,7 @@ def _unprocessable(errors: list[dict]) -> HTTPException:
 
 
 ONLY_VENDORS_ADD = "Only vendor logins can add Vendor → KOC leads"
+DUPLICATE_LEAD = "This lead already exists for this vendor (the same phone, name, date and city)"
 
 
 def require_vendor_login(scope: LeadViewer) -> Viewer:
@@ -116,36 +119,44 @@ def upload_preview(
     existing = crud.existing_keys(
         db, vendor.id, {lead.phone for _, lead in leads if _phone_ok(lead.phone)})
     seen = crud.LeadKeys()
-    out, valid, invalid, duplicates = [], 0, 0, 0
+    checked = []
     for row, lead in leads:
         # A duplicate: the same phone, and no filled name / date / city differing from this vendor's
         # lead or an earlier row
         key = crud.lead_key(lead)
-        duplicate = _phone_ok(lead.phone) and (key in existing or key in seen)
+        duplicate = bool(_phone_ok(lead.phone) and (key in existing or key in seen))
         if lead.ok:
             seen.add(key)
-            if duplicate:
-                duplicates += 1
-            else:
-                valid += 1
-        else:
+        checked.append((row, lead, duplicate))
+    # Already with KOC: valid rows that aren't duplicates (where KOC has it is not revealed)
+    known = already_with_koc.check(db, [lead.phone for _, lead, dup in checked if lead.ok and not dup])
+    out, valid, invalid, duplicates, already = [], 0, 0, 0, 0
+    for row, lead, duplicate in checked:
+        is_known = lead.ok and not duplicate and lead.phone in known
+        if not lead.ok:
             invalid += 1
+        elif duplicate:
+            duplicates += 1
+        elif is_known:
+            already += 1
+        else:
+            valid += 1
         out.append({"row": row, "name": lead.name, "date": lead.date_display,
                     "phone": lead.phone, "city": lead.city, "errors": lead.errors,
-                    "duplicate": bool(duplicate)})
+                    "duplicate": duplicate, "already_with_koc": bool(is_known)})
     return {"rows": out, "valid_count": valid, "invalid_count": invalid,
-            "duplicate_count": duplicates}
+            "duplicate_count": duplicates, "already_with_koc_count": already}
 
 
 # ── Leads ──────────────────────────────────────────────────────────────
 @router.post("/leads/bulk")
 def bulk_create_leads(body: LeadBulkCreate, db: DbSession, scope: VendorLogin):
     """Vendor logins only (admins: 403). Validates every lead again, saves the valid ones and
-    skips duplicates."""
+    skips duplicates and leads already with KOC (those are recorded for admins)."""
     vendor = _target_vendor(db, scope)
     errors, failed, duplicates = [], 0, 0
     seen = crud.LeadKeys()
-    valid = []
+    valid, raw_of = [], {}
     for index, item in enumerate(body.leads):
         lead = flag_template_example(
             validate_lead(item.name, item.date, item.phone, item.city, parse_json_date))
@@ -157,15 +168,21 @@ def bulk_create_leads(body: LeadBulkCreate, db: DbSession, scope: VendorLogin):
         else:
             seen.add(crud.lead_key(lead))
             valid.append(lead)
+            raw_of[id(lead)] = item.model_dump(mode="json", exclude_unset=True)
     existing = crud.existing_keys(db, vendor.id, {lead.phone for lead in valid})
     new = [lead for lead in valid if crud.lead_key(lead) not in existing]
+    known = already_with_koc.check(db, [lead.phone for lead in new])
+    blocked = [lead for lead in new if lead.phone in known]
+    new = [lead for lead in new if lead.phone not in known]
+    already_with_koc.record(db, user_id=scope.user.id, flow=FLOW_VTK, vendor_id=vendor.id, entry=ENTRY_BULK,
+                            items=[(lead.name, raw_of[id(lead)], known[lead.phone]) for lead in blocked])
     saved = crud.insert_new(db, vendor.id, new, scope.user.id) if new else []
     added = len(saved)
     if added:
         lead_activity.log_actions(db, [{"source": "vendor_to_koc", "lead_key": str(row.id), "action": "created",
                                         "field": "name", "old": None, "new": row.name} for row in saved],
                                   actor_user_id=scope.user.id, actor_name=scope.user.name, actor_role=scope.user.role)
-    duplicates += len(valid) - added           # in the database before, or saved meanwhile
+    duplicates += len(valid) - len(blocked) - added   # in the database before, or saved meanwhile
     if added:
         try:
             notifications.notify_admins_vendor_added(
@@ -175,22 +192,32 @@ def bulk_create_leads(body: LeadBulkCreate, db: DbSession, scope: VendorLogin):
             db.rollback()
             logger.exception("Could not create vendor bulk-add notification")
         _queue_whatsapp(db, vendor, saved, scope.user)
-    return {"added": added, "duplicates_skipped": duplicates, "failed": failed, "errors": errors}
+    return {"added": added, "duplicates_skipped": duplicates, "already_with_koc": len(blocked),
+            "failed": failed, "errors": errors}
 
 
 @router.post("/leads", status_code=status.HTTP_201_CREATED,
              responses={201: {"description": LEAD_RESPONSE_DOC}})
 def create_lead(body: LeadCreate, db: DbSession, scope: VendorLogin):
-    """Vendor logins only (admins: 403)."""
+    """Vendor logins only (admins: 403). 409 when it's a duplicate of this vendor's lead, or when
+    the lead is already with KOC (detail.code already_with_koc; not saved, recorded for admins)."""
     vendor = _target_vendor(db, scope)
     lead = validate_lead(body.name, body.date, body.phone, body.city, parse_json_date)
     if not lead.ok:
         raise _unprocessable(lead.errors)
+    if crud.lead_key(lead) in crud.existing_keys(db, vendor.id, {lead.phone}):
+        raise HTTPException(status.HTTP_409_CONFLICT, DUPLICATE_LEAD)
+    match = already_with_koc.check(db, [lead.phone]).get(lead.phone)
+    if match is not None:
+        already_with_koc.record(db, user_id=scope.user.id, flow=FLOW_VTK, vendor_id=vendor.id, entry=ENTRY_MANUAL,
+                                items=[(lead.name, body.model_dump(mode="json", exclude_unset=True,
+                                                                   exclude={"vendor_id"}), match)])
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            {"code": already_with_koc.STATUS, "message": already_with_koc.MESSAGE})
     try:
         lead_id = crud.create_lead(db, vendor.id, lead, scope.user.id)
     except crud.DuplicateLead:
-        raise HTTPException(status.HTTP_409_CONFLICT,
-                            "This lead already exists for this vendor (the same phone, name, date and city)")
+        raise HTTPException(status.HTTP_409_CONFLICT, DUPLICATE_LEAD)
     lead, vendor_name, updater_name, creator_name = crud.get_lead(db, lead_id)
     response = crud.serialize(lead, vendor_name, False, updater_name, creator_name)
     lead_name = lead.name
