@@ -233,9 +233,10 @@ def _export(source: str, format: str, columns, items, viewer) -> Response:
     return _file_response(content, media_type, tabular.filename(f"{source}-leads", ext))
 
 
-def _sheet_export(db, source: str, model, module, filters, sort: str, order: str, format: str, viewer) -> Response:
+def _sheet_export(db, source: str, model, module, filters, sort: str, order: str, format: str, viewer,
+                  search: str | None = None) -> Response:
     _check_cap(db.exec(select(func.count()).select_from(model).where(*filters)).one())
-    rows = db.exec(select(model).where(*filters).order_by(*module.ordering(sort, order))).all()
+    rows = db.exec(select(model).where(*filters).order_by(*module.ordering(sort, order, search))).all()
     items = module.attach_crm(db, [module._out(r) for r in rows])
     return _export(source, format, [*export_cols.SHEET_COLUMNS[source], export_cols.HOT_COLUMN], items, viewer)
 
@@ -251,7 +252,7 @@ def export_whatsapp(
 ):
     """Exactly the requesting user's International list: same filters (GET /whatsapp-leads) and sort."""
     return _sheet_export(db, "whatsapp", WhatsAppLead, whatsapp_ep, whatsapp_ep.build_filters(db, viewer, f),
-                         sort, order, format, viewer)
+                         sort, order, format, viewer, f.common.search)
 
 
 @router.get("/wedding/export")
@@ -265,7 +266,7 @@ def export_wedding(
 ):
     """Exactly the requesting user's Wedding list: same filters (GET /wedding-leads) and sort."""
     return _sheet_export(db, "wedding", WeddingLead, wedding_ep, wedding_ep.build_filters(db, viewer, f),
-                         sort, order, format, viewer)
+                         sort, order, format, viewer, f.common.search)
 
 
 @router.get("/wedding_planner/export")
@@ -279,7 +280,7 @@ def export_wedding_planner(
 ):
     """Exactly the requesting user's Wedding planner list: same filters (GET /wedding-plans) and sort."""
     return _sheet_export(db, "wedding_planner", WeddingPlan, planner_ep, planner_ep.build_filters(db, viewer, f),
-                         sort, order, format, viewer)
+                         sort, order, format, viewer, f.common.search)
 
 
 @router.get("/spin/export")

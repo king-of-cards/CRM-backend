@@ -1,6 +1,5 @@
 """Database access for Vendor to KOC leads and vendors."""
 import math
-import re
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 
@@ -15,10 +14,10 @@ from app.models.vendor_to_koc import (
     CLOSED_STATUSES, AdminLeadRead, LeadSource, UpdateStatus, VendorLeadRead, VendorRead, VendorToKocLead,
 )
 from app.models.vendor_user import VendorUser
+from app.services import lead_filters
 from app.services.vendor_lead_import import CleanLead, signature
 
 LIKE_ESCAPE = "/"
-PHONE_LIKE_RE = re.compile(r"^[\d\s+\-()]*\d[\d\s+\-()]*$")   # digits with phone punctuation only
 PHONE_LOOKUP_CHUNK = 1000
 
 
@@ -162,8 +161,8 @@ def _conditions(f: LeadFilters) -> list:
         matches = [col(lead.name).ilike(pattern, escape=LIKE_ESCAPE),
                    col(lead.city).ilike(pattern, escape=LIKE_ESCAPE),
                    col(lead.phone).like(pattern, escape=LIKE_ESCAPE)]
-        digits = re.sub(r"\D", "", term)
-        if PHONE_LIKE_RE.match(term) and digits != term:   # "98450 12345" matches the phone too
+        digits = lead_filters.phone_term(term)   # "+91 98450 12345", "98450-12345" match the phone too
+        if digits:
             matches.append(col(lead.phone).like(f"%{digits}%"))
         conds.append(or_(*matches))
     if f.statuses:
@@ -213,7 +212,10 @@ def _conditions(f: LeadFilters) -> list:
     return conds
 
 
-def _order_by(sort: str, order: str) -> list:
+def _order_by(sort: str, order: str, search: str | None = None) -> list:
+    if search and search.strip():                 # relevance while searching (lead_filters.search_order)
+        return lead_filters.search_order(search.strip(), VendorToKocLead.name, VendorToKocLead.created_at,
+                                         VendorToKocLead.id)
     desc = order == "desc"
     column = SORT_COLUMNS[sort]
     if sort == "is_hot":
@@ -300,7 +302,7 @@ def export_rows(db: Session, f: LeadFilters, sort: str, order: str, admin: bool)
         .join(Vendor, col(Vendor.id) == lead.vendor_id)
         .outerjoin(updater, col(updater.id) == lead.status_updated_by)
     )
-    return list(db.exec(stmt.where(*_conditions(f)).order_by(*_order_by(sort, order))).all())
+    return list(db.exec(stmt.where(*_conditions(f)).order_by(*_order_by(sort, order, f.search))).all())
 
 
 def set_hot(db: Session, lead: VendorToKocLead, actor_user_id: int, hot: bool) -> None:
@@ -319,7 +321,7 @@ def list_leads(db: Session, f: LeadFilters, sort: str, order: str,
     rows = db.exec(
         _with_names()                                                 # one query, no N+1
         .where(*conds)
-        .order_by(*_order_by(sort, order))
+        .order_by(*_order_by(sort, order, f.search))
         .offset(offset)
         .limit(page_size)
     ).all()

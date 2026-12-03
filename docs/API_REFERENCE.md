@@ -39,6 +39,7 @@ per-vendor access rules, and the CRM details endpoint `PUT /leads/{source}/{lead
 20. [WhatsApp alerts (KwikEngage)](#20-whatsapp-alerts-kwikengage)
 21. [Already with KOC (upload check)](#21-already-with-koc-upload-check)
 22. [Spin assignment rules](#22-spin-assignment-rules)
+23. [Search in lead lists](#23-search-in-lead-lists)
 
 ---
 
@@ -1165,7 +1166,7 @@ leads, whatever they send.
 |---|---|---|---|---|---|
 | `hot` | yes / no | yes / no | yes / no | yes / no | Whether the lead is marked hot; workflow Spin rows use the CRM hot flag sidecar |
 | `follow_up` | `due`, `overdue`, `today`, `upcoming` | same | same | same | Follow-up date relative to today (IST); no-date and closed leads do not match |
-| `search` | ✔ | ✔ | ✔ | ✔ | Text match. Name and email where the source has them, and the phone by its digits (`+91 98450` finds `919845…`). Spin: every visible text field. International: phone, country and event-date text. Wedding: name, email, city, occasion, leads shared. Planner: name, email, city, plan ID, traditions, leads shared |
+| `search` | ✔ | ✔ | ✔ | ✔ | Any case, partial: name, email and city where the source has them, and the phone by its digits (`+91 98450` finds `919845…`); results **ranked**, the sort is ignored while searching ([section 23](#23-search-in-lead-lists)). Spin: every visible text field and the branch's city. International: phone, country and event-date text. Wedding: name, email, city, occasion, leads shared. Planner: name, email, city, plan ID, traditions, leads shared |
 | `date_from`, `date_to` | ✔ | ✔ | ✔ | ✔ | Arrival date, IST days, inclusive (see [Dashboard](#9-dashboard-date-filter)) |
 | `event_from`, `event_to` | ✔ | ✔ | ✔ | ✔ | Event date, `YYYY-MM-DD`, inclusive. Spin: occasion date. International and Wedding: the event date when it reads as a date (text such as "April 2027" never matches). Planner: wedding date (first day, else the 1st of the month) |
 | `upcoming_days` | ✔ | ✔ | ✔ | ✔ | Event from today (IST) to today + N, N from 1 to 366 |
@@ -1327,7 +1328,7 @@ same parameters, the list `total`, the stats `total` and the export's rows are e
 
 | Parameter | Who | Meaning |
 |---|---|---|
-| `search` | all | Name, city or phone (also by its digits: `98450 12345`) |
+| `search` | all | Name, city or phone (also by its digits: `+91 98450 12345`), any case, partial; results ranked, the sort is ignored ([section 23](#23-search-in-lead-lists)) |
 | `date_from`, `date_to` | all | **Arrival** (`created_at`), IST days, inclusive. The rules of the other lists: one date = that day, no future dates, at most 366 days (400 otherwise) |
 | `lead_date_from`, `lead_date_to` | all | The lead's own date, inclusive (400 if from is after to) |
 | `vendor_id` (repeatable) | admin; ignored for vendors | |
@@ -1589,7 +1590,7 @@ left out. Admins, view-only and Dhruva logins: all leads; vendor logins: 403.
 
 | Parameter | Meaning |
 |---|---|
-| `search` | Name, venue, event type, WhatsApp status, response, message sent, follow-up notes, comments, and **any of the lead's phone numbers** by digits (3 or more; `+91 98450 12345` finds `9845012345`) |
+| `search` | Name, venue, event type, WhatsApp status, response, message sent, follow-up notes, comments, and **any of the lead's phone numbers** by digits (phone-like text with 3 or more digits; `+91 98450 12345` finds `9845012345`); results ranked, the sort is ignored ([section 23](#23-search-in-lead-lists)) |
 | `date_from`, `date_to` | **Received** (`created_at`), IST days, inclusive, the rules of the other lists |
 | `event_from`, `event_to` | **Any** of the lead's event dates in the range (`YYYY-MM-DD`, inclusive) |
 | `upcoming_days` | Any event date from today (IST) to today + N, N from 1 to 366 (not with `event_from` / `event_to`) |
@@ -2548,3 +2549,36 @@ respected); answers give `"2026-11-21T00:00:00+05:30"`. Stored as UTC.
 
 Conditions log `{"keywords": [...]}` (`null` = no condition). Rows seeded by the migration are logged
 with `actor_name: "migration"`.
+
+---
+
+## 23. Search in lead lists
+
+`search` works the same way in every lead list: Spin (workflow and CRM leads), International
+(WhatsApp), Wedding, Wedding planner, Vendor → KOC, Dhruva → KOC and KOC → Dhruva. The list, its
+stats and its export always agree.
+
+**What matches** (any case, partial: "contains"):
+
+- **Name, email and city**, where the source has them. Spin: the lead's branch city too (`mysore`
+  finds every lead of the Mysore branch). The fields each list searched before stay searchable
+  (occasion, plan ID, venue, notes, Spin's other fields…).
+- **Phone**, when the text looks like a phone number (digits with spaces, `+`, `-`, brackets or dots,
+  3 or more digits): compared on digits only. An Indian prefix typed in front is dropped: `+91`,
+  `0091`, `91 `, a leading `0`, or `91` before 10 more digits. So `958422`, `95842 21234`,
+  `95842-21234`, `+91 95842 21234` and `919584221234` all find `9584221234`, whether it is stored with
+  the country code or not. Other text never matches phones (`KOC-QP6J5A` no longer matches every phone
+  containing `65`), and neither do fewer than 3 digits.
+
+**Order while searching** (replaces `sort` / `order`, in the list and in the export):
+
+1. the name starts with the text (`ni`, `NITESH` → "Nitesh mahawar");
+2. a word in the name starts with it ("Amit Nitesh");
+3. the name contains it ("Vinitesh Rao");
+4. anything else matched (phone, email, city, other fields);
+
+then newest first within each group (arrival: Spin / KOC → Dhruva / Vendor → KOC / Dhruva →
+`created_at`, International / Wedding → submitted, Planner → updated in the sheet), then the higher id.
+International has no names: newest first. Spin and KOC → Dhruva rank workflow and CRM leads
+together, and paging runs over that ranked list (without a search, CRM leads still come first).
+Without `search` every list keeps its own sort.

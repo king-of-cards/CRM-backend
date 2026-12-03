@@ -103,7 +103,7 @@ def list_wedding_leads(
     filters = build_filters(db, viewer, f)
     total = db.exec(select(func.count()).select_from(WeddingLead).where(*filters)).one()
     rows = db.exec(
-        select(WeddingLead).where(*filters).order_by(*ordering(sort, order))
+        select(WeddingLead).where(*filters).order_by(*ordering(sort, order, f.common.search))
         .offset((page - 1) * page_size).limit(page_size)
     ).all()
     items = [lead_crm.for_viewer(i, viewer) for i in attach_crm(db, [_out(r) for r in rows])]   # vendors: own copy
@@ -155,7 +155,9 @@ def build_filters(db, viewer, f: WeddingFilters) -> list:
     return filters
 
 
-def ordering(sort: str, order: str) -> list:
+def ordering(sort: str, order: str, search: str | None = None) -> list:
+    if search:                                    # relevance while searching (lead_filters.search_order)
+        return lead_filters.search_order(search, WeddingLead.name, WeddingLead.submitted_at, WeddingLead.id)
     column = SORTABLE[sort]
     return [column.is_(None), column.desc() if order == "desc" else column.asc(), WeddingLead.id.desc()]
 

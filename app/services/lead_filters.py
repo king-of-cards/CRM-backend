@@ -1,7 +1,9 @@
 """Filters shared by the four lead lists, their exports and their stats.
 
 Common parameters (every source):
-  search                      name, phone (digits), email where the source has them
+  search                      any case, partial: name, phone, email and city where the source has them
+                              (plus a few source fields); see "Search" below. While set, the list is
+                              ranked by relevance (search_order) instead of its sort
   date_from / date_to         arrival date (IST days; see app/services/periods.py)
   event_from / event_to       event date, inclusive (YYYY-MM-DD)
   upcoming_days               event from today to today + N (not with event_from / event_to)
@@ -28,7 +30,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import or_
+from sqlalchemy import case, func, or_
 from sqlmodel import Session, col, select
 
 from app.models.lead_meta import LeadMeta
@@ -240,19 +242,78 @@ def allowed_keys(db: Session, source: str, viewer, f: CommonFilters) -> set[str]
     return keys
 
 
+# ── Search (every lead list) ───────────────────────────────────────────
+# Text: any case, partial ("contains"). Phone: only when the text looks like a phone number (digits
+# with spaces, +, -, brackets or dots; 3+ digits), compared on digits; an Indian prefix typed in front
+# (+91, 0091, "91 ", 0, or 91 before 10 more digits) is dropped, so "+91 95842 2" finds 9584221234.
+# Ranking (while searching): the name starts with the text (0), a word in the name starts with it (1),
+# the name contains it (2), anything else matched: phone, email, city… (3); then newest first.
+PHONE_TEXT_RE = re.compile(r"^\+?[\d\s\-().]+$")
+RANK_OTHER = 3
+
+
+def phone_term(text: str | None) -> str | None:
+    """The digits to look for in phone numbers, or None (the text isn't a phone number)."""
+    t = (text or "").strip()
+    if not PHONE_TEXT_RE.match(t):
+        return None
+    digits = re.sub(r"\D", "", t)
+    if len(digits) < 3:
+        return None
+    rest = None
+    if digits.startswith("0091"):
+        rest = digits[4:]
+    elif t.startswith("+91") or re.match(r"^91[\s\-.(]", t) or (digits.startswith("91") and len(digits) > 10):
+        rest = digits[2:]
+    elif digits.startswith("0"):
+        rest = digits.lstrip("0")
+    return rest if rest and len(rest) >= 3 else digits
+
+
+def phone_matches(phone, text: str | None) -> bool:
+    """Python twin of the phone part of search_condition."""
+    term = phone_term(text)
+    return bool(term) and term in re.sub(r"\D", "", str(phone or ""))
+
+
+def name_rank(name, text: str) -> int:
+    """Python twin of name_rank_expr: 0 starts with, 1 a word starts with, 2 contains, 3 no."""
+    n, t = str(name or "").casefold(), (text or "").strip().casefold()
+    if not t:
+        return RANK_OTHER
+    return 0 if n.startswith(t) else 1 if f" {t}" in n else 2 if t in n else RANK_OTHER
+
+
+def _like_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def name_rank_expr(name_column, text: str):
+    """SQL: the name rank (see name_rank) of a name column."""
+    t = _like_escape((text or "").strip().lower())
+    name = func.lower(func.coalesce(name_column, ""))
+    return case((name.like(f"{t}%", escape="\\"), 0), (name.like(f"% {t}%", escape="\\"), 1),
+                (name.like(f"%{t}%", escape="\\"), 2), else_=RANK_OTHER)
+
+
+def search_order(text: str, name_column, newest_column, id_column) -> list:
+    """ORDER BY while searching: name rank (name_column None: none), then newest, then id (newest)."""
+    out = [name_rank_expr(name_column, text)] if name_column is not None else []
+    return out + [case((newest_column.is_(None), 1), else_=0), newest_column.desc(), col(id_column).desc()]
+
+
 # ── SQL helpers ────────────────────────────────────────────────────────
 def contains(column, text: str):
     """Case-insensitive "contains", with % and _ taken literally."""
-    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return col(column).ilike(f"%{escaped}%", escape="\\")
+    return col(column).ilike(f"%{_like_escape(text)}%", escape="\\")
 
 
 def search_condition(text: str, text_columns: list, phone_column) -> Any:
-    """Search: any text column contains the text, or the phone contains its digits."""
+    """Search: any text column contains the text, or (phone-like text) the phone contains its digits."""
     parts = [contains(c, text) for c in text_columns]
-    digits = re.sub(r"\D", "", text)
-    if phone_column is not None and digits:
-        parts.append(col(phone_column).like(f"%{digits}%"))
+    term = phone_term(text)
+    if phone_column is not None and term:
+        parts.append(col(phone_column).like(f"%{term}%"))
     return or_(*parts)
 
 

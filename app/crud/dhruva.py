@@ -14,6 +14,7 @@ from app.models.hot_lead import CrmHotLead
 from app.models.user import User
 from app.models.vendor_to_koc import CLOSED_STATUSES, UpdateStatus
 from app.crud.user import display_name
+from app.services import lead_filters
 from app.services.dhruva_import import CleanLead, dates_text, phones_text
 
 DUPLICATE_REASONS = ("in_file", "existing")
@@ -319,8 +320,8 @@ def conditions(f: DhruvaFilters) -> list:
         parts = [_like(c, term) for c in (lead.name, lead.venue, lead.event_type, lead.whatsapp_status,
                                           lead.response, lead.message_sent, lead.follow_up_notes,
                                           lead.additional_comments)]
-        digits = re.sub(r"\D", "", term)
-        if len(digits) >= 3:                     # any of the lead's numbers (the last 10 digits)
+        digits = lead_filters.phone_term(term)  # phone-like text: any of the lead's numbers (10 digits)
+        if digits:
             parts.append(col(lead.id).in_(select(DhruvaPhone.lead_id).where(
                 col(DhruvaPhone.phone).like(f"%{digits[-10:]}%"))))
         conds.append(or_(*parts))
@@ -371,8 +372,11 @@ def conditions(f: DhruvaFilters) -> list:
     return conds
 
 
-def order_by(sort: str, order: str) -> list:
-    """Empty values last; event_date = the earliest event date."""
+def order_by(sort: str, order: str, search: str | None = None) -> list:
+    """Empty values last; event_date = the earliest event date. While searching: relevance
+    (lead_filters.search_order: name rank, then newest)."""
+    if search and search.strip():
+        return lead_filters.search_order(search.strip(), DhruvaLead.name, DhruvaLead.created_at, DhruvaLead.id)
     column = SORT_COLUMNS[sort]
     desc = order == "desc"
     return [case((column.is_(None), 1), else_=0), column.desc() if desc else column.asc(),
@@ -386,7 +390,7 @@ def count(db: Session, f: DhruvaFilters) -> int:
 def list_page(db: Session, f: DhruvaFilters, sort: str, order: str, page: int, page_size: int, admin: bool) -> dict:
     total = count(db, f)
     offset = (page - 1) * page_size
-    rows = db.exec(with_names().where(*conditions(f)).order_by(*order_by(sort, order)).offset(offset).limit(page_size)).all()
+    rows = db.exec(with_names().where(*conditions(f)).order_by(*order_by(sort, order, f.search)).offset(offset).limit(page_size)).all()
     ids = [row[0].id for row in rows]
     dates, numbers = dates_of(db, ids), phones_of(db, ids)
     items = [{"sl_no": offset + i + 1, **serialize(*row, admin=admin, expose_status_updater_id=True,
@@ -400,7 +404,7 @@ def list_page(db: Session, f: DhruvaFilters, sort: str, order: str, page: int, p
 
 
 def all_rows(db: Session, f: DhruvaFilters, sort: str, order: str) -> list[tuple]:
-    return list(db.exec(with_names().where(*conditions(f)).order_by(*order_by(sort, order))).all())
+    return list(db.exec(with_names().where(*conditions(f)).order_by(*order_by(sort, order, f.search))).all())
 
 
 def stats(db: Session, f: DhruvaFilters, today: date) -> dict:

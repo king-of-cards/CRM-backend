@@ -32,7 +32,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import (
-    Boolean, LargeBinary, MetaData, Numeric, String, Table, Text, literal_column,
+    Boolean, LargeBinary, MetaData, Numeric, String, Table, Text, literal, literal_column,
     ColumnElement, and_, bindparam, case, cast, false, func, null, or_, select, true,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -574,6 +574,49 @@ def _workflow_branch_counts(flow: str = SPIN) -> dict[str, int]:
         return {}
 
 
+def _search_condition(table, text_exprs: list, term: str, branch_expr, branch_ids) -> Any:
+    """WHERE part of a search: any visible text field contains the text (ILIKE, one bound parameter,
+    % _ / escaped); phone-like text: the phone's digits contain its digits; branch ids from the city."""
+    pattern = bindparam("search_pattern", _like_pattern(term), type_=Text)
+    parts = [e.ilike(pattern, escape=LIKE_ESCAPE) for e in text_exprs]
+    digits = lead_filters.phone_term(term)
+    if digits and "phone" in table.c:
+        phone_digits = func.regexp_replace(cast(table.c["phone"], Text), "[^0-9]", "", "g")
+        parts.append(phone_digits.like(bindparam("search_phone", f"%{digits}%", type_=Text)))
+    if branch_ids and branch_expr is not None:
+        parts.append(branch_expr.in_([str(i) for i in branch_ids]))
+    return or_(*parts) if parts else false()
+
+
+_EPOCH = datetime(1970, 1, 1)
+
+
+def _ranked_window(added: list, start: int, length: int, term: str, branch, filters: dict, flow: str):
+    """A search's page over the CRM leads (`added`, already matched) and the workflow leads: all ranked
+    together (lead_filters.name_rank, then newest), then [start, start + length). Returns (the page's
+    CRM leads, the page's workflow rows as list_spin_leads gives them with "total" = every workflow
+    match, the page's keys in order)."""
+    ranked = list_spin_leads(None, 1, 1, term, None, "asc", branch, filters or None, ranked=True,
+                             flow=flow)["ranked"]
+    entries = [(lead_filters.name_rank(getattr(lead, "name", None), term), to_naive_utc(lead.created_at),
+                lead.lead_key, lead) for lead in added]
+    entries += [(rank, created, key, None) for key, rank, created in ranked]
+    entries.sort(key=_search_sort_key)
+    window = entries[start:start + length]
+    workflow_keys = [e[2] for e in window if e[3] is None]
+    data = list_spin_leads(None, 1, max(1, len(workflow_keys)), None, None, "asc", None,
+                           {"ids_in": workflow_keys}, 0, len(workflow_keys), flow=flow)
+    data["total"] = len(ranked)
+    return [e[3] for e in window if e[3] is not None], data, [e[2] for e in window]
+
+
+def _search_sort_key(entry: tuple) -> tuple:
+    """(rank, created naive UTC, key, …): rank, then newest (no date last), then the higher id."""
+    rank, created, key = entry[0], entry[1], entry[2]
+    number = int(re.sub(r"\D", "", key) or 0)
+    return (rank, created is None, -(created - _EPOCH).total_seconds() if created else 0, -number, key)
+
+
 def list_spin_leads(
     _admin: Any = None,
     page: int = 1,
@@ -587,10 +630,17 @@ def list_spin_leads(
     limit: int | None = None,
     keys_only: bool = False,
     flow: str = SPIN,
+    ranked: bool = False,
 ):
     """offset/limit override page/page_size (used to page after the CRM's own spin leads).
     flow: spin or koc_to_dhruva (which rows of spin_lead; see the module docstring).
     keys_only=True: {"keys": [every matching lead id as text], "total"}, no rows (stats).
+    ranked=True: {"ranked": [(lead id as text, name rank, created_at naive UTC)] for every match, "total"}
+    (merged_page ranks a search over workflow and CRM leads; see lead_filters.search_order).
+
+    search: any case, partial, over the visible text fields; phone-like text also over the phone's
+    digits (lead_filters.phone_term); and filters["search_branch_ids"]: leads of branches whose city
+    matches (filters_for).
 
     filters (all optional):
       pincode        leads whose pincode starts with this
@@ -662,20 +712,16 @@ def list_spin_leads(
     # The required-key base filter always comes first.
     conditions = list(base)
     term = (search or "").strip()
+    flt = filters or {}
+    branch_name, branch_expr = _branch_field(table, json_fields)
     if term:
-        pattern = bindparam("search_pattern", _like_pattern(term), type_=Text)
-        conditions.append(
-            or_(*(e.ilike(pattern, escape=LIKE_ESCAPE) for e in text_exprs))
-            if text_exprs else false()
-        )
+        conditions.append(_search_condition(table, text_exprs, term, branch_expr, flt.get("search_branch_ids")))
 
     # Branch filter: only leads from this store
-    branch_name, branch_expr = _branch_field(table, json_fields)
     if branch not in (None, ""):
         conditions.append(branch_expr == str(branch) if branch_expr is not None else false())
 
     # Other filters (pincode, budget, and the CRM-based ones turned into lead ids)
-    flt = filters or {}
     pk_text = cast(list(table.primary_key.columns)[0], Text)
     _, pin_expr = _named_field(table, json_fields, PINCODE_FIELD_NAMES)
     _, budget_expr = _named_field(table, json_fields, BUDGET_FIELD_NAMES)
@@ -733,6 +779,20 @@ def list_spin_leads(
         except SQLAlchemyError as exc:
             raise _db_error(exc, "query")
         return {"keys": keys, "total": len(keys)}
+
+    if ranked:
+        created_col = next((table.c[c] for c in ("created_at", "createdAt", "created") if c in table.c), None)
+        name_col = table.c["name"] if "name" in table.c else None
+        rank = (lead_filters.name_rank_expr(cast(name_col, Text), term) if name_col is not None and term
+                else literal(lead_filters.RANK_OTHER))
+        try:
+            with read_connection() as conn:
+                rows = conn.execute(select(pk_text, rank, created_col if created_col is not None else null())
+                                    .where(*conditions)).all()
+        except SQLAlchemyError as exc:
+            raise _db_error(exc, "query")
+        out = [(str(k), int(r), to_naive_utc(c)) for k, r, c in rows]
+        return {"ranked": out, "total": len(out)}
 
     query = (
         select(*(e.label(f"f{i}") for i, e in enumerate(select_exprs)))
@@ -837,7 +897,27 @@ def filters_for(db, viewer, f: SpinFilters, flow: str = SPIN) -> dict:
     if c.origins:
         flt["origins"] = list(c.origins)
         flt["no_workflow"] = "workflow" not in c.origins
+    if c.search:                              # search also finds leads by their branch's city
+        ids = search_branch_ids(db, c.search)
+        if ids:
+            flt["search_branch_ids"] = ids
     return flt
+
+
+def search_branch_ids(db, text: str) -> list[str]:
+    """Branch ids (text) whose city contains the text (any case): the Branches page and the built-in
+    stores, as the list shows them."""
+    from app.services.branches import branches_by_id
+    from app.services.stores import STORES
+
+    t = (text or "").strip().casefold()
+    if not t:
+        return []
+    found = {str(b["id"]) for b in branches_by_id(db).values() if t in str(b.get("city") or "").casefold()}
+    known = {str(k) for k in branches_by_id(db)}
+    found |= {str(s["id"]) for s in STORES.values()
+              if str(s["id"]) not in known and t in str(s.get("city") or "").casefold()}
+    return sorted(found)
 
 
 def filter_options(viewer, db, flow: str = SPIN) -> dict:
@@ -964,7 +1044,9 @@ def merged_page(db, start: int, length: int, search, sort, order, branch, filter
 
     Spin leads added/imported in the CRM (MySQL, archived ones left out) come first, then the
     workflow leads (PostgreSQL); paging runs over both. The CRM ones are read fresh every time.
-    An unknown sort name is rejected with 400 by list_spin_leads. Also used by the export."""
+    With a search, both are ranked together instead (name rank, then newest; the sort is ignored):
+    see _ranked_window. An unknown sort name is rejected with 400 by list_spin_leads. Also used by
+    the export."""
     from app.services import crm_spin_leads, lead_crm
     from app.services.branches import branches_by_id
 
@@ -972,8 +1054,11 @@ def merged_page(db, start: int, length: int, search, sort, order, branch, filter
     added_page = added[start:start + length]
     pg_offset = max(0, start - len(added))
     pg_limit = length - len(added_page)
+    page_keys = None                          # searching: the page's lead keys, in rank order
 
-    if filters or not use_cache:
+    if (search or "").strip():                # searching: CRM and workflow leads ranked together
+        added_page, data, page_keys = _ranked_window(added, start, length, search.strip(), branch, filters, flow)
+    elif filters or not use_cache:
         # Filters that use the CRM's own data change whenever someone edits a lead: no cache
         data = list_spin_leads(None, 1, length, search, sort, order, branch, filters or None, pg_offset, pg_limit,
                                flow=flow)
@@ -992,6 +1077,9 @@ def merged_page(db, start: int, length: int, search, sort, order, branch, filter
     # Sidecar: the workflow database is read-only, so the CRM details (vendor, update,
     # quote, conversion amount) come from our own crm_lead_meta table, matched by the lead's id.
     pk = next((c.name for c in _get_table().primary_key.columns), "id")
+    if page_keys is not None:                 # searching: CRM and workflow rows in rank order
+        position = {k: i for i, k in enumerate(page_keys)}
+        items.sort(key=lambda i: position.get(str(i.get(pk)), len(position)))
     pin_key, city_key = _spin_location_keys(data["columns"])
     branch_key = data.get("branch_column")
     branches = branches_by_id(db)

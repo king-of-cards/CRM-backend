@@ -81,7 +81,7 @@ def list_whatsapp_leads(
     filters = build_filters(db, viewer, f)
     total = db.exec(select(func.count()).select_from(WhatsAppLead).where(*filters)).one()
     rows = db.exec(
-        select(WhatsAppLead).where(*filters).order_by(*ordering(sort, order))
+        select(WhatsAppLead).where(*filters).order_by(*ordering(sort, order, f.common.search))
         .offset((page - 1) * page_size).limit(page_size)
     ).all()
     items = [lead_crm.for_viewer(i, viewer) for i in attach_crm(db, [_out(r) for r in rows])]   # vendors: own copy
@@ -119,7 +119,9 @@ def build_filters(db, viewer, f: WhatsAppFilters) -> list:
     return filters
 
 
-def ordering(sort: str, order: str) -> list:
+def ordering(sort: str, order: str, search: str | None = None) -> list:
+    if search:                                    # relevance while searching (lead_filters.search_order)
+        return lead_filters.search_order(search, None, WhatsAppLead.submitted_at, WhatsAppLead.id)
     # Rows without a value go last in both directions; id keeps the order stable
     column = SORTABLE[sort]
     return [column.is_(None), column.desc() if order == "desc" else column.asc(), WhatsAppLead.id.desc()]
