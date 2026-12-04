@@ -85,7 +85,8 @@ class VendorDashboardTests(VendorToKocTestCase):
         self.assertEqual(o["kpis"], {"total": 4, "pending": 1, "interested": 0, "not_interested": 0, "quoted_count": 0, "quoted_total": 0,
                                     "converted": 1, "converted_pct": 25.0, "conversion_count": 1, "conversion_total": 20000, "payout_count": 0, "payout_total": 0,
                                     "conversion_amount_count": 0, "conversion_amount_total": 0,
-                                    "quotes_count": 0, "hot_count": 1})
+                                    "quotes_count": 0, "hot_count": 1, "will_call_back": 1, "purchased_elsewhere": 0,
+                                    "purchased_with_us": 1, "not_converted": 0})
         self.assertEqual((o["pending"], o["converted"], o["converted_pct"], o["purchased_with_us"]), (1, 1, 25.0, 1))
         self.assertEqual({k: v for k, v in o["by_status"].items() if v},
                          {"pending": 1, "converted": 1, "will_call_back": 1, "purchased_with_us": 1})
@@ -98,8 +99,10 @@ class VendorDashboardTests(VendorToKocTestCase):
         self.assertEqual(o["top_cities_sources"], ["vendor_to_koc"])                     # default: vendor_to_koc only
         vendors = {v["vendor_name"]: v for v in o["per_vendor"]}
         self.assertEqual(vendors["Phodeo"], {"vendor_id": self.phodeo_id, "vendor_name": "Phodeo", "is_active": True,
-                                             "leads": 3,
+                                             "leads": 3, "total": 3,
                                              "interested": 0, "converted": 1, "pending": 1, "converted_pct": 33.3,
+                                             "will_call_back": 0, "not_interested": 0, "purchased_elsewhere": 0,
+                                             "purchased_with_us": 1, "not_converted": 0,
                                              "average_days_to_update": 1.5})
         self.assertEqual(vendors["Other Vendor"]["average_days_to_update"], 3.0)
         self.assertEqual([l["name"] for l in o["latest"]], ["D2", "D1", "D4", "D5"])          # newest first
@@ -145,7 +148,8 @@ class VendorDashboardTests(VendorToKocTestCase):
                                      "quoted_total": 100000, "converted": 1, "converted_pct": 33.3,
                                     "conversion_count": 1, "conversion_total": 90000, "payout_count": 0, "payout_total": 0,
                                     "conversion_amount_count": 1, "conversion_amount_total": 90000,
-                                    "quotes_count": 1, "hot_count": 1})
+                                    "quotes_count": 1, "hot_count": 1, "will_call_back": 0, "purchased_elsewhere": 0,
+                                    "purchased_with_us": 1, "not_converted": 0})
         admin = self.dash()
         self.assertEqual((admin["kpis"]["quoted_count"], admin["kpis"]["quoted_total"]), (2, 107000))
         self.assertEqual(set(self.dash()), VENDOR_KEYS | ADMIN_ONLY_KEYS)

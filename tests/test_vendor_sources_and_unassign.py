@@ -178,7 +178,8 @@ class VendorToKocTests(Base):
                           rows["RJ"]["is_active"]), (0, None, None, True))
         self.assertEqual((rows["Gone"]["leads"], rows["Gone"]["pending"], rows["Gone"]["is_active"]), (1, 1, False))
         self.assertEqual([v["vendor_name"] for v in o["per_vendor"]][-2:], ["OHP", "RJ"])  # zeros last, by name
-        self.assertEqual(o["dhruva"], {"received": 3, "interested": 1, "converted": 1, "pending": 1})
+        self.assertEqual(o["dhruva"], {"received": 3, "total": 3, "interested": 1, "converted": 1, "pending": 1,
+                                       "not_interested": 0, "will_call_back": 0, "purchased_elsewhere": 0, "purchased_with_us": 0, "not_converted": 0})
         self.assertEqual(self.get("/analytics/vendor-to-koc", "viewer", date_from="2026-11-01",
                                   date_to="2026-11-21")["dhruva"]["received"], 3)
         everything = self.get("/analytics/vendor-to-koc", period="all")

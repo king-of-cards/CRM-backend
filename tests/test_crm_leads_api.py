@@ -26,6 +26,7 @@ from contextlib import contextmanager  # noqa: E402
 from datetime import date, datetime, timezone  # noqa: E402
 from unittest import mock  # noqa: E402
 
+from fastapi import HTTPException  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from openpyxl import Workbook, load_workbook  # noqa: E402
 from sqlalchemy import BigInteger, Column, MetaData, Table, inspect  # noqa: E402
@@ -121,7 +122,8 @@ def workflow_details(row: dict) -> dict:
 
 
 def fake_list_spin_leads(_admin=None, page=1, page_size=50, search=None, sort=None, order="asc", branch=None,
-                         filters=None, offset=None, limit=None, keys_only=False, flow="spin", ranked=False):
+                         filters=None, offset=None, limit=None, keys_only=False, flow="spin", ranked=False,
+                         sort_values=False):
     start = (page - 1) * page_size if offset is None else offset
     count = page_size if limit is None else limit
     if flow == spin_ep.KOC_TO_DHRUVA:          # KOC -> Dhruva: its rule over every live row (listed or not)
@@ -165,6 +167,18 @@ def fake_list_spin_leads(_admin=None, page=1, page_size=50, search=None, sort=No
         rows = [r for r in rows if str(r.get("branch_id")) == str(branch)]
     if keys_only:
         return {"keys": [str(r["id"]) for r in rows], "total": len(rows)}
+    if sort_values:                     # as the SQL: timestamps as naive UTC, range keys as their first number
+        if sort not in {c["name"] for c in WORKFLOW_COLUMNS} | {"created_at"}:
+            raise HTTPException(400, "Invalid sort column")
+
+        def sort_value(r):
+            value = r.get(sort)
+            if sort in ("created_at", "consent_at"):
+                return spin_ep.to_naive_utc(value)
+            if sort.split(".")[-1] in spin_ep.RANGE_SORT_KEYS:
+                return spin_ep.first_number(value)
+            return value
+        return {"values": [(str(r["id"]), sort_value(r)) for r in rows], "total": len(rows)}
     if ranked:
         ranks = [(str(r["id"]), lead_filters.name_rank(r.get("name"), search or ""), spin_ep.to_naive_utc(r["created_at"]))
                  for r in rows]

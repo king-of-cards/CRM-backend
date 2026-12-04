@@ -20,8 +20,7 @@ from app.models.vendor import Vendor
 from app.models.wedding_lead import WeddingLead
 from app.models.wedding_plan import WeddingPlan
 from app.models.whatsapp_lead import WhatsAppLead
-from app.services.lead_filters import UPDATE_VALUES
-from app.services import access, lead_crm
+from app.services import access, kpis, lead_crm
 
 logger = logging.getLogger(__name__)
 
@@ -283,7 +282,7 @@ def _build_stats() -> dict:
         }
 
         blank = lambda: {  # noqa: E731
-            "leads": 0, "pending": 0, **dict.fromkeys(UPDATE_VALUES, 0),
+            "leads": 0, "total": 0, **dict.fromkeys(kpis.STATUSES, 0),     # the statuses add up to total
             "quoted": 0, "quoted_value": 0, "converted_value": 0,
             "by_source": defaultdict(int),
         }
@@ -296,8 +295,9 @@ def _build_stats() -> dict:
                     continue
                 s = per_vendor[info["vendor"]["name"]]
                 s["leads"] += 1
+                s["total"] += 1
                 s["by_source"][source] += 1
-                s[info["update_status"] or "pending"] += 1
+                s[kpis.status_key(info["update_status"])] += 1
                 if info["quoted_amount"] or info["quoted_date"]:
                     s["quoted"] += 1
                     s["quoted_value"] += info["quoted_amount"] or 0

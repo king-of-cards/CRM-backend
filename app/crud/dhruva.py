@@ -414,9 +414,7 @@ def stats(db: Session, f: DhruvaFilters, today: date) -> dict:
     dates = dates_of(db, [r.id for r in rows])
     numbers = phones_of(db, [r.id for r in rows])
     soon = today + timedelta(days=30)
-    by_status = {"pending": 0, **{s.value: 0 for s in UpdateStatus}}
-    for r in rows:
-        by_status[r.update_status or "pending"] = by_status.get(r.update_status or "pending", 0) + 1
+    by_status = kpis.status_counts(r.update_status for r in rows)    # every Update value; adds up to total
     return {
         "total": len(rows),
         "kpis": kpis.compute(rows, payout=False),             # Dhruva: no payout yet

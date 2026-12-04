@@ -24,7 +24,7 @@ from sqlmodel import Session, select
 
 from app.api.deps import AllTimeDefaultPeriod, DashboardPeriod, DbSession, DhruvaSectionUser, LeadViewer
 from app.core import response_cache
-from app.services import access, kpis, periods
+from app.services import access, kpis, lead_filters, periods
 from app.services.lead_sources import parse_sources
 from app.db.session import engine, read_connection, read_engine
 from app.models.lead_meta import LeadMeta
@@ -198,7 +198,7 @@ def _workflow_spin_rows() -> list[dict] | None:
 def _all_source_city_data(db: Session, period, sources: tuple[str, ...], vtk_rows: list[tuple] | None = None,
                           all_time: bool = False) -> dict:
     """Build the shared all-source city aggregate for analytics responses that expose Top cities."""
-    wedding = (db.exec(select(WeddingLead.submitted_at, WeddingLead.city).where(
+    wedding = (db.exec(select(lead_filters.received_at(WeddingLead), WeddingLead.city).where(
         WeddingLead.is_deleted == False  # noqa: E712
     )).all() if "wedding" in sources else [])
     planner = (db.exec(select(WeddingPlan.updated_in_sheet_at, WeddingPlan.city).where(
@@ -282,7 +282,8 @@ def _build(db: Session, keys: dict[str, set[str]] | None = None,
     city_sources: the sources Top cities is computed over (see `_parse_city_sources`).
 
     Arrival date of a lead (India calendar day): spin created_at, International and Wedding
-    submitted_at, Wedding planner updated_in_sheet_at (the sheet's "Last updated"); added and
+    submitted_at (first_seen_at when the sheet's timestamp is blank: lead_filters.received_at),
+    Wedding planner updated_in_sheet_at (the sheet's "Last updated"); added and
     imported leads use the same columns (filled with the entry time, or the uploaded value).
     Every number covers the leads that arrived in the period; this_week / last_week keep their
     original meaning (last 7 days vs the 7 before) until the screen stops using them."""
@@ -293,13 +294,14 @@ def _build(db: Session, keys: dict[str, set[str]] | None = None,
 
     # Load the sheet tables (only the columns needed); the arrival time is the first column
     wa = db.exec(
-        select(WhatsAppLead.submitted_at, WhatsAppLead.event_date, WhatsAppLead.country, WhatsAppLead.sheet_key).where(
+        select(lead_filters.received_at(WhatsAppLead), WhatsAppLead.event_date, WhatsAppLead.country,
+               WhatsAppLead.sheet_key).where(
             WhatsAppLead.is_deleted == False  # noqa: E712
         )
     ).all()
     wd = db.exec(
         select(
-            WeddingLead.submitted_at, WeddingLead.event_date, WeddingLead.city, WeddingLead.occasion,
+            lead_filters.received_at(WeddingLead), WeddingLead.event_date, WeddingLead.city, WeddingLead.occasion,
             WeddingLead.budget_amount, WeddingLead.shared_with, WeddingLead.is_repeat, WeddingLead.sheet_key,
         ).where(WeddingLead.is_deleted == False)  # noqa: E712
     ).all()
@@ -684,8 +686,9 @@ def _vtk_build(db: Session, vendor_id: int | None, period, admin: bool,
     engaged_statuses = {UpdateStatus.INTERESTED.value, UpdateStatus.WILL_CALL_BACK.value, UpdateStatus.CONVERTED.value}
 
     def blank(vendor_id: int, name: str, active: bool) -> dict:
-        return {"vendor_id": vendor_id, "vendor_name": name, "is_active": active, "leads": 0, "interested": 0,
-                "converted": 0, "pending": 0, "_days": []}
+        # leads (= total) and a count per Update value (kpis.STATUSES), which add up to leads
+        return {"vendor_id": vendor_id, "vendor_name": name, "is_active": active, "leads": 0, "total": 0,
+                **dict.fromkeys(kpis.STATUSES, 0), "_days": []}
 
     # Admins: every active vendor (zeros when no leads), plus inactive ones with leads in the period
     per_vendor: dict[int, dict] = {}
@@ -696,9 +699,8 @@ def _vtk_build(db: Session, vendor_id: int | None, period, admin: bool,
     for lead, name in current:
         v = per_vendor.setdefault(lead.vendor_id, blank(lead.vendor_id, name, lead.vendor_id not in inactive))
         v["leads"] += 1
-        v["interested"] += lead.update_status == UpdateStatus.INTERESTED.value
-        v["converted"] += lead.update_status == UpdateStatus.CONVERTED.value
-        v["pending"] += lead.update_status is None
+        v["total"] += 1
+        v[kpis.status_key(lead.update_status)] += 1
         if lead.update_status is not None and lead.status_updated_at is not None and lead.created_at is not None:
             created = lead.created_at if lead.created_at.tzinfo else lead.created_at.replace(tzinfo=timezone.utc)
             updated = lead.status_updated_at if lead.status_updated_at.tzinfo else lead.status_updated_at.replace(tzinfo=timezone.utc)
@@ -718,12 +720,12 @@ def _vtk_build(db: Session, vendor_id: int | None, period, admin: bool,
     # Everyone (vendor logins: over their own leads only)
     out.update({
         "not_filtered": ["follow_ups_due", "next_follow_ups"],
-        "pending": status_of.count(None),
+        "pending": kpis.status_counts(status_of)["pending"],
         "follow_ups_due": sum(1 for lead, _ in due if lead.follow_up_date <= today),
         "converted": converted,
         "converted_pct": round(converted / received * 100, 1) if received else None,
         "purchased_with_us": status_of.count(UpdateStatus.PURCHASED_WITH_US.value),
-        "by_status": {"pending": status_of.count(None), **{s.value: status_of.count(s.value) for s in UpdateStatus}},
+        "by_status": kpis.status_counts(status_of),       # every Update value; adds up to received
         "funnel": {
             "received": received,
             "updated": sum(1 for s in status_of if s is not None),
@@ -745,9 +747,8 @@ def _vtk_build(db: Session, vendor_id: int | None, period, admin: bool,
         "per_vendor": vendors_out,
         "dhruva": {
             "received": len(dhruva),
-            "interested": sum(1 for lead in dhruva if lead.update_status == UpdateStatus.INTERESTED.value),
-            "converted": sum(1 for lead in dhruva if lead.update_status == UpdateStatus.CONVERTED.value),
-            "pending": sum(1 for lead in dhruva if lead.update_status is None),
+            "total": len(dhruva),
+            **kpis.status_counts(lead.update_status for lead in dhruva),     # adds up to total
         },
         **city_data,
         "by_source": {s.value: sum(1 for lead, _ in current if lead.source == s.value) for s in LeadSource},
@@ -815,7 +816,6 @@ def dhruva_overview(user: DhruvaSectionUser, db: DbSession, period: AllTimeDefau
     from app.services import hot_leads
     hot_keys = hot_leads.hot_keys(db, "dhruva")
     numbers["hot_count"] = sum(1 for r in leads if str(r.id) in hot_keys)
-    numbers["pending"] = sum(1 for r in leads if r.update_status is None)
     numbers["upcoming_30_days"] = sum(1 for r in leads if r.event_date is not None
                                       and today <= r.event_date <= today + timedelta(days=30))
 
@@ -854,8 +854,7 @@ def dhruva_overview(user: DhruvaSectionUser, db: DbSession, period: AllTimeDefau
         "events_by_month": [{"month": m, "count": months[m]} for m in sorted(months)],
         "no_event_date": sum(1 for r in leads if r.event_date is None),
         "inflow": inflow,
-        "by_status": {"pending": numbers["pending"],
-                      **{s.value: sum(1 for r in leads if r.update_status == s.value) for s in UpdateStatus}},
+        "by_status": kpis.status_counts(r.update_status for r in leads),
         "latest": [dcrud.serialize(*t, admin=admin, is_hot=str(t[0].id) in hot_keys) for t in latest],
     }
 
@@ -890,7 +889,7 @@ def koc_to_dhruva_overview(user: DhruvaSectionUser, db: DbSession, period: AllTi
 
     Open lead: Update none, interested or will call back (koc_dhruva.is_open). Every number covers the leads received
     in the period, except follow_ups_due (every open lead with a follow-up due today or earlier)."""
-    from app.models.vendor_to_koc import STATUS_LABELS, UpdateStatus
+    from app.models.vendor_to_koc import STATUS_LABELS
     from app.services import hot_leads, koc_dhruva
     from app.services.branches import branches_by_id
     from app.services.stores import pincode_area, store_for
@@ -952,7 +951,6 @@ def koc_to_dhruva_overview(user: DhruvaSectionUser, db: DbSession, period: AllTi
     open_leads = [r for r in leads if is_open(r)]
     numbers.update({
         "shared": len(leads),
-        "pending": sum(1 for r in leads if status(r) is None),
         "follow_ups_due": sum(1 for r in rows if is_open(r) and meta(r) is not None
                               and meta(r).follow_up_date is not None and meta(r).follow_up_date <= today),
     })
@@ -1057,7 +1055,7 @@ def koc_to_dhruva_overview(user: DhruvaSectionUser, db: DbSession, period: AllTi
         # Kept for the current screen
         "by_occasion": _top(occasions, 10),
         "inflow": inflow,
-        "by_status": {"pending": statuses.count(None), **{s.value: statuses.count(s.value) for s in UpdateStatus}},
+        "by_status": kpis.status_counts(statuses),
         "top_cities": _top_cities([(koc_dhruva.SOURCE, r["city"] or pincode_area(r["pincode"])) for r in leads]),
     }
 

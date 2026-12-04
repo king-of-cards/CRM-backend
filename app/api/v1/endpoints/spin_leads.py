@@ -602,19 +602,64 @@ def _ranked_window(added: list, start: int, length: int, term: str, branch, filt
                 lead.lead_key, lead) for lead in added]
     entries += [(rank, created, key, None) for key, rank, created in ranked]
     entries.sort(key=_search_sort_key)
-    window = entries[start:start + length]
-    workflow_keys = [e[2] for e in window if e[3] is None]
+    return _window_page([(e[2], e[3]) for e in entries[start:start + length]], len(ranked), flow)
+
+
+def _window_page(window: list[tuple], workflow_total: int, flow: str):
+    """window: the page's (key, CRM lead or None for a workflow row), in order. Loads only the page's
+    workflow rows. Returns (the page's CRM leads, the workflow rows as list_spin_leads gives them with
+    "total" = workflow_total, the page's keys in order)."""
+    workflow_keys = [key for key, lead in window if lead is None]
     data = list_spin_leads(None, 1, max(1, len(workflow_keys)), None, None, "asc", None,
                            {"ids_in": workflow_keys}, 0, len(workflow_keys), flow=flow)
-    data["total"] = len(ranked)
-    return [e[3] for e in window if e[3] is not None], data, [e[2] for e in window]
+    data["total"] = workflow_total
+    return [lead for _, lead in window if lead is not None], data, [key for key, _ in window]
+
+
+def _key_number(key: str) -> int:
+    """The number in a lead key ("crm-12" -> 12, "4306" -> 4306): the tie-break, as the primary key."""
+    return int(re.sub(r"\D", "", str(key)) or 0)
+
+
+def _sorted_window(added: list, start: int, length: int, sort: str, order: str, branch, filters: dict,
+                   flow: str, use_cache: bool):
+    """A page of the list without a search: the CRM leads (`added`, already matched) and the workflow
+    leads sorted together by `sort` (crm_spin_leads.comparable; empty values last in both directions,
+    then the higher / lower id), then [start, start + length). Returns as _window_page.
+
+    Every matching workflow lead's sort value is read (one light query); without filters it is cached
+    like the pages were (FRESH_SECONDS, refreshed in the background)."""
+    from app.services import crm_spin_leads
+
+    def load():
+        return list_spin_leads(None, 1, 1, None, sort, order, branch, filters or None, sort_values=True,
+                               flow=flow)["values"]
+
+    if filters or not use_cache:
+        values = load()
+    else:
+        values = response_cache.get(("spin", "sort-values", sort, branch or None, flow), load,
+                                    fresh=FRESH_SECONDS, stale=STALE_SECONDS)
+    entries = [(crm_spin_leads._sort_value(lead, sort), lead.lead_key, lead) for lead in added]
+    entries += [(crm_spin_leads.comparable(value), key, None) for key, value in values]
+    desc = order == "desc"
+    with_value = sorted((e for e in entries if e[0] is not None),
+                        key=lambda e: (e[0], _key_number(e[1]), e[1]), reverse=desc)
+    without = sorted((e for e in entries if e[0] is None), key=lambda e: (_key_number(e[1]), e[1]), reverse=desc)
+    window = (with_value + without)[start:start + length]
+    return _window_page([(key, lead) for _, key, lead in window], len(values), flow)
+
+
+def default_sort() -> str:
+    """The list's sort when none is asked for: the workflow table's created column (newest first)."""
+    table = _get_table()
+    return next((c for c in ("created_at", "createdAt", "created") if c in table.c), "created_at")
 
 
 def _search_sort_key(entry: tuple) -> tuple:
     """(rank, created naive UTC, key, …): rank, then newest (no date last), then the higher id."""
     rank, created, key = entry[0], entry[1], entry[2]
-    number = int(re.sub(r"\D", "", key) or 0)
-    return (rank, created is None, -(created - _EPOCH).total_seconds() if created else 0, -number, key)
+    return (rank, created is None, -(created - _EPOCH).total_seconds() if created else 0, -_key_number(key), key)
 
 
 def list_spin_leads(
@@ -631,12 +676,15 @@ def list_spin_leads(
     keys_only: bool = False,
     flow: str = SPIN,
     ranked: bool = False,
+    sort_values: bool = False,
 ):
     """offset/limit override page/page_size (used to page after the CRM's own spin leads).
     flow: spin or koc_to_dhruva (which rows of spin_lead; see the module docstring).
     keys_only=True: {"keys": [every matching lead id as text], "total"}, no rows (stats).
     ranked=True: {"ranked": [(lead id as text, name rank, created_at naive UTC)] for every match, "total"}
     (merged_page ranks a search over workflow and CRM leads; see lead_filters.search_order).
+    sort_values=True (needs sort): {"values": [(lead id as text, its sort value)] for every match, "total"}
+    (merged_page sorts workflow and CRM leads together; see _sorted_window).
 
     search: any case, partial, over the visible text fields; phone-like text also over the phone's
     digits (lead_filters.phone_term); and filters["search_branch_ids"]: leads of branches whose city
@@ -780,6 +828,14 @@ def list_spin_leads(
             raise _db_error(exc, "query")
         return {"keys": keys, "total": len(keys)}
 
+    if sort_values:
+        try:
+            with read_connection() as conn:
+                rows = conn.execute(select(pk_text, sortable[sort]).where(*conditions)).all()
+        except SQLAlchemyError as exc:
+            raise _db_error(exc, "query")
+        return {"values": [(str(k), v) for k, v in rows], "total": len(rows)}
+
     if ranked:
         created_col = next((table.c[c] for c in ("created_at", "createdAt", "created") if c in table.c), None)
         name_col = table.c["name"] if "name" in table.c else None
@@ -825,15 +881,10 @@ def list_spin_leads(
 
 
 # ── Endpoint (cached) ──────────────────────────────────────────────────
-# The workflow database is remote, so each page is kept in memory: repeat requests are
-# answered instantly and refreshed in the background (see app/core/response_cache.py).
+# The workflow database is remote, so the sort values of an unfiltered list are kept in memory:
+# repeat requests are answered quickly and refreshed in the background (app/core/response_cache.py).
 FRESH_SECONDS = 60
 STALE_SECONDS = 1800
-
-
-def _cache_key(offset, limit, search, sort, order, branch=None, flow=SPIN):
-    return ("spin", offset, limit, (search or "").strip().lower(), sort, order, branch or None) + \
-        (() if flow == SPIN else (flow,))
 
 
 def _spin_location_keys(columns: list[dict]) -> tuple[str | None, str | None]:
@@ -1031,7 +1082,7 @@ def spin_leads_endpoint(
     f: Filters,
     page: int = Query(1, ge=1),
     page_size: PageSize = 10,
-    sort: str | None = Query(None, description="Column name or additional_details.<key>"),
+    sort: str | None = Query(None, description="Column name or additional_details.<key>; none: newest first"),
     order: Literal["asc", "desc"] = Query("asc"),
 ):
     """Spin leads (live workflow rows and every CRM spin lead): see `list_page`."""
@@ -1042,34 +1093,26 @@ def merged_page(db, start: int, length: int, search, sort, order, branch, filter
                 flow: str = SPIN) -> dict:
     """Rows [start, start + length) of the combined list of a flow, with CRM details and branch.
 
-    Spin leads added/imported in the CRM (MySQL, archived ones left out) come first, then the
-    workflow leads (PostgreSQL); paging runs over both. The CRM ones are read fresh every time.
-    With a search, both are ranked together instead (name rank, then newest; the sort is ignored):
-    see _ranked_window. An unknown sort name is rejected with 400 by list_spin_leads. Also used by
-    the export."""
+    Spin leads added/imported in the CRM (MySQL, archived ones left out) and the workflow leads
+    (PostgreSQL) are sorted together by `sort` (_sorted_window); no sort = newest first (the created
+    column, descending, whatever `order` says). Paging runs over both. The CRM ones are read fresh
+    every time. With a search, both are ranked together instead (name rank, then newest; the sort is
+    ignored): see _ranked_window. An unknown sort name is rejected with 400 by list_spin_leads. Also
+    used by the export."""
     from app.services import crm_spin_leads, lead_crm
     from app.services.branches import branches_by_id
 
-    added = crm_spin_leads.matching(db, search, sort, order, branch, filters, flow)
-    added_page = added[start:start + length]
-    pg_offset = max(0, start - len(added))
-    pg_limit = length - len(added_page)
-    page_keys = None                          # searching: the page's lead keys, in rank order
+    if not sort:                              # no sort asked for: newest first
+        sort, order = default_sort(), "desc"
+    added = crm_spin_leads.matching(db, search, None, "asc", branch, filters, flow)
 
-    if (search or "").strip():                # searching: CRM and workflow leads ranked together
+    # The page's lead keys in order: CRM and workflow leads together, ranked (search) or sorted.
+    # Filters that use the CRM's own data change whenever someone edits a lead: those are not cached.
+    if (search or "").strip():
         added_page, data, page_keys = _ranked_window(added, start, length, search.strip(), branch, filters, flow)
-    elif filters or not use_cache:
-        # Filters that use the CRM's own data change whenever someone edits a lead: no cache
-        data = list_spin_leads(None, 1, length, search, sort, order, branch, filters or None, pg_offset, pg_limit,
-                               flow=flow)
     else:
-        data = response_cache.get(
-            _cache_key(pg_offset, pg_limit, search, sort, order, branch, flow),
-            lambda: list_spin_leads(None, 1, length, search, sort, order, branch, None, pg_offset, pg_limit,
-                                    flow=flow),
-            fresh=FRESH_SECONDS,
-            stale=STALE_SECONDS,
-        )
+        added_page, data, page_keys = _sorted_window(added, start, length, sort, order, branch, filters, flow,
+                                                     use_cache)
     items = [crm_spin_leads.to_item(lead, data["columns"]) for lead in added_page] + [
         {**item, "origin": "workflow"} for item in data["items"]
     ]
@@ -1077,9 +1120,8 @@ def merged_page(db, start: int, length: int, search, sort, order, branch, filter
     # Sidecar: the workflow database is read-only, so the CRM details (vendor, update,
     # quote, conversion amount) come from our own crm_lead_meta table, matched by the lead's id.
     pk = next((c.name for c in _get_table().primary_key.columns), "id")
-    if page_keys is not None:                 # searching: CRM and workflow rows in rank order
-        position = {k: i for i, k in enumerate(page_keys)}
-        items.sort(key=lambda i: position.get(str(i.get(pk)), len(position)))
+    position = {k: i for i, k in enumerate(page_keys)}      # CRM and workflow rows in page order
+    items.sort(key=lambda i: position.get(str(i.get(pk)), len(position)))
     pin_key, city_key = _spin_location_keys(data["columns"])
     branch_key = data.get("branch_column")
     branches = branches_by_id(db)
@@ -1131,13 +1173,14 @@ def merged_page(db, start: int, length: int, search, sort, order, branch, filter
 
 
 def warm_first_pages() -> None:
-    """Load the pages the dashboard and the Spin leads tab open with, before anyone asks."""
+    """Load the sort values the Spin leads tab opens with (newest first), before anyone asks."""
     if read_engine is None:
         return
-    # (offset, limit) as requested when there are no CRM spin leads in front of them
-    for args in ((0, 1, None, None, "asc"), (0, 10, None, None, "asc"), (0, 10, None, "created_at", "desc")):
-        offset, limit, *rest = args
-        response_cache.warm(
-            _cache_key(*args),
-            lambda o=offset, n=limit, r=rest: list_spin_leads(None, 1, n, *r, None, None, o, n),
-        )
+    try:
+        sort = default_sort()
+    except Exception:  # noqa: BLE001
+        logger.warning("spin-leads: could not warm the first page", exc_info=True)
+        return
+    response_cache.warm(("spin", "sort-values", sort, None, SPIN),
+                        lambda: list_spin_leads(None, 1, 1, None, sort, "desc", None, None,
+                                                sort_values=True)["values"])

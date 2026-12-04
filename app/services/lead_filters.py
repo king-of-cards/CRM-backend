@@ -349,3 +349,11 @@ def counted(values) -> list[dict]:
             counts[v] = counts.get(v, 0) + 1
     return [{"value": v, "count": n} for v, n in sorted(counts.items(), key=lambda kv: (-kv[1], str(kv[0]).lower()))]
 
+
+# ── Arrival time of sheet leads ──────────────────────────────────────────
+def received_at(model):
+    """International and Wedding leads: when the lead was received, as SQL. The sheet's timestamp
+    (submitted_at), or when the CRM first saw the row (first_seen_at) when the timestamp is blank or
+    can't be read. The lists' "Newest first", their period filter, "last 7 days" and the dashboards
+    use it."""
+    return func.coalesce(model.submitted_at, model.first_seen_at)

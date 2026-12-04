@@ -19,7 +19,7 @@ from app.services import access, also_in, kpis, lead_crm, lead_filters
 router = APIRouter(prefix="/wedding-leads", tags=["wedding-leads"])
 
 SORTABLE = {
-    "submitted_at": WeddingLead.submitted_at,
+    "submitted_at": lead_filters.received_at(WeddingLead),      # blank timestamp: first seen
     "event_date": WeddingLead.event_date,
     "budget_amount": WeddingLead.budget_amount,
     "name": WeddingLead.name,
@@ -125,7 +125,7 @@ def build_filters(db, viewer, f: WeddingFilters) -> list:
     if c.period is not None:
         # Arrived in the period (IST days): submitted_at is stored in UTC
         start, end = c.period.utc_bounds()
-        filters += [WeddingLead.submitted_at >= start, WeddingLead.submitted_at < end]
+        filters += [lead_filters.received_at(WeddingLead) >= start, lead_filters.received_at(WeddingLead) < end]
     if c.event_from is not None:
         filters.append(WeddingLead.event_date >= c.event_from)
     if c.event_to is not None:
@@ -157,7 +157,7 @@ def build_filters(db, viewer, f: WeddingFilters) -> list:
 
 def ordering(sort: str, order: str, search: str | None = None) -> list:
     if search:                                    # relevance while searching (lead_filters.search_order)
-        return lead_filters.search_order(search, WeddingLead.name, WeddingLead.submitted_at, WeddingLead.id)
+        return lead_filters.search_order(search, WeddingLead.name, lead_filters.received_at(WeddingLead), WeddingLead.id)
     column = SORTABLE[sort]
     return [column.is_(None), column.desc() if order == "desc" else column.asc(), WeddingLead.id.desc()]
 
@@ -193,7 +193,7 @@ def wedding_lead_stats(viewer: LeadViewer, db: DbSession, f: Filters):
 
     return {
         "total": count(),
-        "last_7_days": count(WeddingLead.submitted_at >= now - timedelta(days=7)),
+        "last_7_days": count(lead_filters.received_at(WeddingLead) >= now - timedelta(days=7)),
         "upcoming_events": count(WeddingLead.event_date >= date.today()),
         "not_shared": count(WeddingLead.shared_with.is_(None)),
         "repeats": count(WeddingLead.is_repeat == True),  # noqa: E712

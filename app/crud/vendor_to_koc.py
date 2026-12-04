@@ -11,7 +11,7 @@ from sqlmodel import Session, col, select
 from app.models.user import User
 from app.models.vendor import Vendor
 from app.models.vendor_to_koc import (
-    CLOSED_STATUSES, AdminLeadRead, LeadSource, UpdateStatus, VendorLeadRead, VendorRead, VendorToKocLead,
+    CLOSED_STATUSES, AdminLeadRead, LeadSource, VendorLeadRead, VendorRead, VendorToKocLead,
 )
 from app.models.vendor_user import VendorUser
 from app.services import lead_filters
@@ -269,12 +269,12 @@ def lead_stats(db: Session, f: LeadFilters, admin: bool, today: date) -> dict:
            "by_source": {s.value: by_source.get(s.value, 0) for s in LeadSource}}
     from app.services import kpis
 
-    by_status = dict(db.exec(select(lead.update_status, func.count()).where(*conds).group_by(lead.update_status)).all())
-    out["kpis"] = kpis.compute(db.exec(select(lead).where(*conds)).all())
+    leads = db.exec(select(lead).where(*conds)).all()
+    out["kpis"] = kpis.compute(leads)
     due = db.exec(select(func.count()).select_from(lead).where(
         *conds, col(lead.follow_up_date) <= today,
         or_(col(lead.update_status).is_(None), col(lead.update_status).not_in(sorted(CLOSED_STATUSES))))).one()
-    out["by_status"] = {"pending": by_status.get(None, 0), **{s.value: by_status.get(s.value, 0) for s in UpdateStatus}}
+    out["by_status"] = kpis.status_counts(l.update_status for l in leads)    # every Update value; adds up to total
     out["follow_ups_due"] = due
     if not admin:
         return out

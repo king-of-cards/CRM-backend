@@ -18,7 +18,8 @@ and every one of them is listed (the budget / quantity rule is only shown).
 """
 import json
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from functools import lru_cache
 from typing import Any
 
@@ -177,13 +178,24 @@ def _sort_value(lead: CrmSpinLead, sort: str) -> Any:
         return (0, lead.id or 0)
     else:
         value = getattr(lead, sort, None)
+    return comparable(value)
+
+
+def comparable(value: Any) -> Any:
+    """A sort value as a comparable tuple, or None (always listed last, like NULLS LAST): numbers,
+    then dates and times (UTC), then text (any case). Used for CRM leads and for the workflow rows'
+    sort values, so spin_leads.merged_page can sort both together."""
     if value is None or value == "":
         return None
     if isinstance(value, bool):
         return (0, int(value))
-    if isinstance(value, (int, float)):
-        return (0, value)
-    if isinstance(value, (datetime, date)):
+    if isinstance(value, (int, float, Decimal)):
+        return (0, float(value))
+    if isinstance(value, datetime):
+        if value.tzinfo:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return (1, value.isoformat())
+    if isinstance(value, date):
         return (1, value.isoformat())
     return (2, _text(value).casefold())
 

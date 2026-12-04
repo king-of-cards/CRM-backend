@@ -40,6 +40,7 @@ per-vendor access rules, and the CRM details endpoint `PUT /leads/{source}/{lead
 21. [Already with KOC (upload check)](#21-already-with-koc-upload-check)
 22. [Spin assignment rules](#22-spin-assignment-rules)
 23. [Search in lead lists](#23-search-in-lead-lists)
+24. [Default order of the lists (newest first)](#24-default-order-of-the-lists-newest-first)
 
 ---
 
@@ -924,16 +925,18 @@ preview, import, add, get, edit, archive, unarchive), `POST`/`PATCH /vendors`,
 
 **List rows:** whatsapp, wedding and wedding planner items have `origin` (`sheet`, `added`,
 `imported`); spin items have `origin` (`workflow`, `added`, `imported`). Added/imported spin leads
-(not archived) are listed first, then the workflow leads; paging and `total` cover both. Each
+(not archived) and the workflow leads are sorted together ([newest first by
+default](#24-default-order-of-the-lists-newest-first)); paging and `total` cover both. Each
 item's `crm` object has `auto_assign` (`false` for leads uploaded unassigned).
 
 ---
 
-**`GET /vendors/stats` (admin):** per vendor `leads`, `pending` and a count for each of the 7
+**`GET /vendors/stats` (admin):** per vendor `leads` (and the same as `total`), `pending` and a count for each of the 7
 update values (`converted`, `not_converted`, `purchased_elsewhere`, `purchased_with_us`,
 `will_call_back`, `interested`, `not_interested`), `quoted` / `quoted_value` (leads with a quote and
 their sum), `converted_value` (the sum of conversion amounts), `conversion_rate` (`converted` of
-`leads`, %) and `by_source`. The old `other` and `follow_up` counts are gone.
+`leads`, %) and `by_source`. The old `other` and `follow_up` counts are gone. `pending` and the 7
+counts add up to `total` (an unknown Update value counts as `pending`).
 
 ## 7. Limits
 
@@ -1028,30 +1031,47 @@ optional. Admins and vendor users; vendor users only ever get their own leads.
 |---|---|
 | Spin, workflow | `spin_lead.created_at` |
 | Spin, added/imported | `crm_spin_leads.created_at`: the entry time, or the uploaded "Created" |
-| International, Wedding | `submitted_at`: the sheet's time; for added/imported leads the entry time or the uploaded "Submitted" |
+| International, Wedding | `submitted_at`: the sheet's time; for added/imported leads the entry time or the uploaded "Submitted". When it is blank (the sheet's timestamp is empty or can't be read): `first_seen_at`, when the CRM first saw the row |
 | Wedding planner | `updated_in_sheet_at`: the sheet's "Last updated"; for added/imported plans the entry time or the uploaded "Updated" |
 
 A planner visitor who continues a plan later moves it to that later day; the sheet has no
-separate "submitted" time. Leads with no arrival time are never in a period, so the dashboard doesn't count them.
+separate "submitted" time. International and Wedding leads always have an arrival time (the
+`first_seen_at` fallback, since 2026-12-03); the same arrival is used by the lists' "Newest first",
+their `date_from` / `date_to` filter and `last_7_days`.
 
-### KPIs: the same six everywhere
+### KPIs: the same everywhere, adding up to total
 
 Every lead screen's stats and dashboards return a `kpis` object with the same core keys, computed
-the same way over the leads they cover:
+the same way over the leads they cover (`app/services/kpis.py`):
 
 ```json
-{"total": 120, "pending": 80, "interested": 14, "not_interested": 9, "quoted_count": 11, "quoted_total": 1650000,
- "converted": 6, "converted_pct": 5.0, "conversion_count": 5, "conversion_total": 720000}
+{"total": 120, "pending": 60, "interested": 14, "will_call_back": 10, "not_interested": 9,
+ "purchased_elsewhere": 12, "purchased_with_us": 5, "converted": 6, "not_converted": 4,
+ "quoted_count": 11, "quoted_total": 1650000, "converted_pct": 5.0, "conversion_count": 5, "conversion_total": 720000}
 ```
 
 | Key | Meaning |
 |---|---|
 | `total` | Leads counted |
-| `pending` | No Update yet (Pending: `update_status` empty, or no CRM details at all). Added 2026-11-30 to every `kpis` (list stats, `/analytics/overview` `kpis` and `outcomes.<source>`, Vendor → KOC, Dhruva, KOC → Dhruva); the screens that already had a separate `pending` / `by_status.pending` keep it |
-| `interested`, `not_interested` | Update is "interested" / "not_interested" |
+| `pending` | No Update yet (Pending: `update_status` empty, or no CRM details at all). An Update value outside the 7 below (old data) is counted here too |
+| `interested`, `will_call_back`, `not_interested`, `purchased_elsewhere`, `purchased_with_us`, `converted`, `not_converted` | Leads with that Update. The four added on 2026-12-03 are `will_call_back`, `purchased_elsewhere`, `purchased_with_us` and `not_converted` |
 | `quoted_count`, `quoted_total` | Leads with a quoted amount, and their sum (rupees) |
-| `converted`, `converted_pct` | Update is "converted"; % of `total`, 1 decimal, `null` with no leads |
+| `converted_pct` | `converted`, % of `total`, 1 decimal, `null` with no leads |
 | `conversion_count`, `conversion_total` | Leads with a conversion amount, and their sum (rupees) |
+
+**They add up:** `pending + interested + will_call_back + not_interested + purchased_elsewhere +
+purchased_with_us + converted + not_converted = total`, in every block that has them:
+
+- every `kpis` (all list stats, `/analytics/overview` `kpis` and each `outcomes.<source>`,
+  `/analytics/vendor-to-koc`, `/analytics/dhruva`, `/analytics/koc-to-dhruva`);
+- every `by_status` (Vendor → KOC and Dhruva stats, the Vendor → KOC, Dhruva and KOC → Dhruva
+  dashboards): the 8 keys, adding up to the block's `total` / `received`;
+- the Vendor → KOC dashboard's `per_vendor` rows and `dhruva` summary, and `GET /vendors/stats`
+  per vendor: each has `total` (= `leads` / `received`) and the 8 counts.
+
+A lead with several vendors counts once, with its overall Update ([Several vendors per
+lead](#19-several-vendors-per-lead)); a vendor login's numbers use its own copy. Already with KOC
+(`/already-with-koc/stats`) counts uploads, not Updates, and is not part of this.
 
 Dashboard `kpis` and overview outcomes also include `conversion_amount_count` and
 `conversion_amount_total`: converted leads with a conversion amount and the sum for those same
@@ -1111,7 +1131,7 @@ left out quietly, `vendor_to_koc` stays). `all` is unchanged. Admins and view-on
 | `new_in_period` | New in period, tiles' "+N" | Leads that arrived in the period |
 | `previous_period` | Comparison | The same number of days right before `date_from` |
 | `change_pct` | % change | `new_in_period` vs `previous_period`, rounded; `null` when the previous period has 0 |
-| `kpis` | KPI tiles | [The six KPIs](#kpis-the-same-six-everywhere) over every source's leads of the period (spin left out when the workflow database can't be read) |
+| `kpis` | KPI tiles | [The KPIs](#kpis-the-same-everywhere-adding-up-to-total) over every source's leads of the period (spin left out when the workflow database can't be read) |
 | `source_mix` | Source mix, tiles' % bar | `[{source, count, pct}]` of `new_in_period` |
 | `trend` | Lead inflow | `[{date, end, <source counts>}]`: one point per day; for periods over 90 days, 7-day buckets starting at `date_from` (the last may be shorter). `period.granularity` says which |
 | `photography_budget`, `guests`, `budget_fit`, `repeats` | Budgets & size | Leads that arrived in the period |
@@ -1122,7 +1142,7 @@ left out quietly, `vendor_to_koc` stays). `all` is unchanged. Admins and view-on
 | `top_countries`, `occasions`, `partners` | Lists | Leads that arrived in the period |
 | `upcoming_by_month` | Upcoming events by month | Leads that arrived in the period, by event month (from this month) |
 | `needs_attention` | Needs attention | `{not_shared, over_budget, total}` among the leads that arrived in the period. `by_source`: `{wedding, wedding_planner}`, each `{not_shared, over_budget, total}` (wedding leads have no budget fit, so their `over_budget` is 0) |
-| `outcomes` | CRM results per source | `{spin, whatsapp, wedding, wedding_planner, all}`, each [the six KPIs](#kpis-the-same-six-everywhere) plus `leads` (= `total`, kept for the current screen) over the leads that arrived in the period (all of the viewer's leads for `period=all`). `interested` / `converted`: the Update is "interested" / "converted".  The values come from the CRM details (`crm_lead_meta`) with the same lead keys as the lists, so they equal the list totals for `update_status=interested`, `update_status=not_interested`, `update_status=converted`, `quote=has` and `conversion=has` with the same dates, and each list's stats `kpis`. `spin` is `null` (and left out of `all`) when the workflow database can't be read. Spin covers the live workflow rows and every CRM spin lead |
+| `outcomes` | CRM results per source | `{spin, whatsapp, wedding, wedding_planner, all}`, each [the KPIs](#kpis-the-same-everywhere-adding-up-to-total) plus `leads` (= `total`, kept for the current screen) over the leads that arrived in the period (all of the viewer's leads for `period=all`). `interested` / `converted`: the Update is "interested" / "converted".  The values come from the CRM details (`crm_lead_meta`) with the same lead keys as the lists, so they equal the list totals for `update_status=interested`, `update_status=not_interested`, `update_status=converted`, `quote=has` and `conversion=has` with the same dates, and each list's stats `kpis`. `spin` is `null` (and left out of `all`) when the workflow database can't be read. Spin covers the live workflow rows and every CRM spin lead |
 | Removed | | `average_per_day`, `upcoming_30_days` and `wedding_budget` are no longer returned |
 | `this_week`, `last_week` | (current screen) | **Original meaning**, not the period: the last 7 days vs the 7 before. Kept until the screen uses `new_in_period` / `previous_period`, then removed |
 
@@ -1148,7 +1168,7 @@ below. The same parameters work on:
 - each source's export (`GET /crm-leads/{source}/export`);
 - the stats endpoints (`GET /spin-leads/stats`, `/whatsapp-leads/stats`, `/wedding-leads/stats`,
   `/wedding-plans/stats`), whose numbers are all computed over the filtered leads. Each has
-  [`kpis`](#kpis-the-same-six-everywhere); the sheet sources keep their other numbers
+  [`kpis`](#kpis-the-same-everywhere-adding-up-to-total); the sheet sources keep their other numbers
   (`last_7_days`, `upcoming_events`, …). Spin's returns `{total, kpis}`.
 
 A list, its export and its stats share one filter definition, so for the same parameters the list
@@ -1302,7 +1322,7 @@ paths, shapes and rules. Base path: `/api/v1/vendor-to-koc`.
 | `POST /leads/bulk` | vendor | `{leads: [{name, date, phone, city}]}` (at most 5,000). Validates each lead again, saves the valid ones, skips duplicates and leads already with KOC. Returns `{added, duplicates_skipped, already_with_koc, failed, errors: [{index, field, message}]}` |
 | `POST /leads` | vendor | One lead: `{name, date, phone, city}`. 201 with the lead; 409 duplicate; 409 `{"detail": {"code": "already_with_koc", "message": …}}` when KOC already has the phone (not saved); 422 field errors |
 | `GET /leads` | all | The list with [the filters below](#filters-list-stats-and-export), `page`, `page_size` (10, 25, 50 or 100, default 10; others: 422). Returns `{items (each with sl_no), total, page, page_size, pages}` |
-| `GET /leads/stats` | all | Header numbers over the same filtered leads: `{total, by_source, by_status (incl. pending), follow_ups_due, kpis}` ([KPIs](#kpis-the-same-six-everywhere)); admins also `by_vendor` |
+| `GET /leads/stats` | all | Header numbers over the same filtered leads: `{total, by_source, by_status (incl. pending), follow_ups_due, kpis}` ([KPIs](#kpis-the-same-everywhere-adding-up-to-total)); admins also `by_vendor` |
 | `GET /leads/export` | all | The same filtered leads as a file (`format=xlsx` (default) or `csv`), see [Export](#export-1) |
 | `GET /leads/template` | any login | The upload template (`format=xlsx` or `csv`): Name, Date, Phone, City and one example row, dates `DD-MM-YYYY` |
 | `GET /leads/{id}` | all | One lead (another vendor's: 404) |
@@ -1377,13 +1397,13 @@ cached per viewer, period and source selection.
 | `period` | all | As in the overview (`granularity` day / week / month) |
 | `received` | all | Leads that arrived in the period |
 | `change_pct` | all | `received` vs the previous period; `null` for all time or with 0 before |
-| `kpis` | all | [The six KPIs](#kpis-the-same-six-everywhere) over the period's leads (vendors: their own). `average_per_day` was removed |
+| `kpis` | all | [The KPIs](#kpis-the-same-everywhere-adding-up-to-total) over the period's leads (vendors: their own). `average_per_day` was removed |
 | `inflow`, `inflow_vendors` | all | Points `{date, end, total, vendors: {"<vendor id>": n}}` plus the vendor legend `[{id, name}]` |
 | `previous_received` | admin | Leads in the previous period |
 | `pending`, `converted`, `converted_pct`, `purchased_with_us` | all | Over the period's leads (`converted_pct` of `received`, 1 decimal) |
-| `by_status` | all | `pending` plus every status |
-| `per_vendor` | admin | `[{vendor_id, vendor_name, is_active, leads, interested, converted, pending, converted_pct, average_days_to_update}]` for **every active vendor** (zeros, and `null` rates, when it has no leads in the period) plus inactive vendors with leads in the period (`is_active: false`); most leads first, then by name. `average_days_to_update` is the average days from `created_at` to `status_updated_at`, over leads with a status |
-| `dhruva` | admin | Dhruva as a partner: `{received, interested, converted, pending}` over the Dhruva → KOC leads received in the period (archived left out; `pending` = no Update) |
+| `by_status` | all | `pending` plus every status; adds up to `received` |
+| `per_vendor` | admin | `[{vendor_id, vendor_name, is_active, leads, total (= leads), pending, interested, will_call_back, not_interested, purchased_elsewhere, purchased_with_us, converted, not_converted, converted_pct, average_days_to_update}]` (the 8 counts add up to `total`) for **every active vendor** (zeros, and `null` rates, when it has no leads in the period) plus inactive vendors with leads in the period (`is_active: false`); most leads first, then by name. `average_days_to_update` is the average days from `created_at` to `status_updated_at`, over leads with a status |
+| `dhruva` | admin | Dhruva as a partner: `{received, total (= received), pending, interested, will_call_back, not_interested, purchased_elsewhere, purchased_with_us, converted, not_converted}` over the Dhruva → KOC leads received in the period (archived left out; `pending` = no Update; the 8 counts add up to `total`) |
 | `funnel` | all | `{received, updated (has a status), engaged (interested, will call back or converted), converted}`; `purchased_with_us` is separate |
 | `top_cities`, `top_cities_sources`, `top_cities_no_city`, `top_cities_no_city_by_source`, `by_source` | admin | Top cities covers the period's leads of the selected `sources` (default Vendor → KOC only, every vendor); `top_cities_sources` lists the sources included |
 | `latest` | admin | The 6 newest leads of the period (lead objects) |
@@ -1644,12 +1664,12 @@ number covers the leads received in the period.
 | `period` | As in the overview (`all_time`, `granularity` day / week / month, `previous`) |
 | `received` | Leads received in the period |
 | `previous_period`, `change_pct` | Leads in the same number of days right before, and the % change; `null` for all time (or with 0 before, `change_pct`) |
-| `kpis` | [The six KPIs](#kpis-the-same-six-everywhere) plus `pending`, `upcoming_30_days` (events from today to today + 30), date-filtered `hot_count`, and `conversion_amount_count` / `conversion_amount_total` for converted leads with an amount |
+| `kpis` | [The KPIs](#kpis-the-same-everywhere-adding-up-to-total) plus `pending`, `upcoming_30_days` (events from today to today + 30), date-filtered `hot_count`, and `conversion_amount_count` / `conversion_amount_total` for converted leads with an amount |
 | `by_event_type` | `[{value, count}]`; "engagement, wedding" counts for both; values lower-case |
 | `top_venues` | Top 10 `[{value, count}]`; spellings that differ only in case or spacing are one venue |
 | `events_by_month` | `[{month: "2026-12", count}]` by the earliest event date; `no_event_date`: leads without an event date |
 | `inflow` | `[{date, end, total}]` by received date: days, 7-day buckets over 90 days, months for all time |
-| `by_status` | `pending` plus the 7 Update values |
+| `by_status` | `pending` plus the 7 Update values; adds up to `received` |
 | `latest` | The 6 newest leads of the period (lead objects) |
 
 ## 14. Notifications and hot leads
@@ -1934,7 +1954,7 @@ Dhruva → KOC leads.
 
 | Need | Endpoint |
 |---|---|
-| List, stats, filter options | `GET /leads`, `/leads/stats`, `/leads/filter-options` |
+| List, stats, filter options | `GET /leads`, `/leads/stats`, `/leads/filter-options`. The list and the export take `sort` (a column, `additional_details.<key>`, or `received`) and `order`; no `sort` = newest first ([list order](#24-default-order-of-the-lists-newest-first)) |
 | Export (exactly the list) | `GET /leads/export?format=xlsx\|csv` |
 | One lead | `GET /leads/{lead_key}` (404 when the lead doesn't match the rule) |
 | CRM details | `GET`/`PUT /leads/{lead_key}/crm` |
@@ -2578,7 +2598,55 @@ stats and its export always agree.
 4. anything else matched (phone, email, city, other fields);
 
 then newest first within each group (arrival: Spin / KOC → Dhruva / Vendor → KOC / Dhruva →
-`created_at`, International / Wedding → submitted, Planner → updated in the sheet), then the higher id.
+`created_at`, International / Wedding → submitted, or first seen when blank, Planner → updated in the
+sheet), then the higher id.
 International has no names: newest first. Spin and KOC → Dhruva rank workflow and CRM leads
-together, and paging runs over that ranked list (without a search, CRM leads still come first).
-Without `search` every list keeps its own sort.
+together, and paging runs over that ranked list. Without `search` every list keeps its own sort
+([newest first by default](#24-default-order-of-the-lists-newest-first)).
+
+---
+
+## 24. Default order of the lists (newest first)
+
+Every lead list opens newest first. With no `sort` (and no `search`; see [Search](#23-search-in-lead-lists)):
+
+| List | Default order | "Arrived" means |
+|---|---|---|
+| Spin (`/spin-leads`) | Newest first | `created_at`: the workflow row's, or the CRM lead's (added / imported) |
+| KOC → Dhruva (`/koc-to-dhruva/leads`) | Newest first | `created_at` ("Received"): the workflow row's, or the upload's |
+| International (`/whatsapp-leads`) | `sort=submitted_at`, `order=desc` | The sheet's submission time; **first seen** when it is blank |
+| Wedding (`/wedding-leads`) | `sort=submitted_at`, `order=desc` | The sheet's timestamp; **first seen** when it is blank |
+| Wedding planner (`/wedding-plans`) | `sort=updated`, `order=desc` (Recently updated) | The sheet's "Last updated" |
+| Vendor → KOC (`/vendor-to-koc/leads`) | `sort=created_at`, `order=desc` | When it was uploaded or added |
+| Dhruva (`/dhruva/leads`) | `sort=created_at`, `order=desc` | When it was uploaded or added |
+
+Leads with the same time (one upload, one sheet sync) are ordered by id, the higher first.
+
+**Spin and KOC → Dhruva (changed 2026-12-03):** CRM leads (added / imported history, KOC → Dhruva
+uploads) and workflow leads are sorted **together** by the chosen `sort`, then paged; `total`
+covers both. Before, every CRM lead came first, whatever the sort, so the 1,760 imported history
+leads pushed the newest workflow leads to page 177. Also:
+
+- No `sort`: newest first, whatever `order` says (before: the oldest id first).
+- Any `sort` (a column or `additional_details.<key>`) orders CRM and workflow leads alike; empty
+  values last in both directions; ties: the higher id first (`desc`) or the lower (`asc`).
+- KOC → Dhruva also takes `sort=received` (the "Received" column, the screen's "Oldest first"),
+  which used to answer `400 Invalid sort column`.
+- The export follows the same order. A vendor login gets its own leads in the same order.
+- The sort values of every matching workflow lead are read in one light query (no rows), and only
+  the page's rows are loaded. Without filters they are kept for 60 seconds and refreshed in the
+  background, as the pages were, so a new workflow lead shows within about a minute.
+
+**International and Wedding: blank sheet timestamps (2026-12-03).** A lead whose sheet timestamp is
+empty, or can't be read, uses when the CRM first saw it (`first_seen_at`) as its arrival: in
+"Newest first" (`sort=submitted_at`), in the `date_from` / `date_to` filter, in `last_7_days` and on
+the dashboards. Before, it sorted last and was never in a period. The lead's `submitted_at` field
+itself stays as the sheet has it (`null`).
+
+**Sheet sync reads more timestamps (2026-12-04):**
+- Wedding: when the sheet has no "Timestamp" header, the untitled first column (read as
+  `Column 1`) gives `submitted_at`. The lead key still uses the "Timestamp" header's text (none),
+  so existing leads keep their keys and CRM details.
+- International: hour `24` means midnight of the next day: `17/08/2026, 24:39:25 IST` is 18 Aug
+  00:39:25 IST. A row whose sheet text is unchanged but now reads as a different time is updated
+  on the next sync.

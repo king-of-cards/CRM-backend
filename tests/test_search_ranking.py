@@ -256,8 +256,8 @@ class SpinSearchTests(SearchBase):
         stats = self.client.get(f"{API}/spin-leads/stats", params={"search": "ni"}).json()
         self.assertEqual(stats["total"], 5)
 
-    def test_no_search_keeps_crm_leads_first(self):
-        self.assertEqual(self.names(), ["Nitesh mahawar", "Vinitesh Rao", "Bob", "Nitesh Kumar", "Amit Nitesh", "Zed"])
+    def test_no_search_newest_first_over_crm_and_workflow_leads(self):
+        self.assertEqual(self.names(), ["Zed", "Bob", "Vinitesh Rao", "Amit Nitesh", "Nitesh Kumar", "Nitesh mahawar"])
 
     def test_export_follows_the_ranking(self):
         resp = self.client.get(f"{API}/crm-leads/spin/export", params={"format": "csv", "search": "ni"})
