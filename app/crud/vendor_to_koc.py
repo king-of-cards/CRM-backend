@@ -14,7 +14,7 @@ from app.models.vendor_to_koc import (
     CLOSED_STATUSES, AdminLeadRead, LeadSource, VendorLeadRead, VendorRead, VendorToKocLead,
 )
 from app.models.vendor_user import VendorUser
-from app.services import lead_filters
+from app.services import access, lead_filters
 from app.services.vendor_lead_import import CleanLead, signature
 
 LIKE_ESCAPE = "/"
@@ -424,6 +424,7 @@ def unlink_user(db: Session, user_id: int, vendor_id: int) -> bool:
         return False
     db.delete(link)
     db.commit()
+    access.forget_links()
     return True
 
 
@@ -435,3 +436,4 @@ def link_user(db: Session, user_id: int, vendor_id: int) -> None:
         link.vendor_id = vendor_id
         db.add(link)
     db.commit()
+    access.forget_links()

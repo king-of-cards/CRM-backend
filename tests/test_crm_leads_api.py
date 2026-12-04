@@ -124,9 +124,9 @@ def workflow_details(row: dict) -> dict:
 
 def fake_list_spin_leads(_admin=None, page=1, page_size=50, search=None, sort=None, order="asc", branch=None,
                          filters=None, offset=None, limit=None, keys_only=False, flow="spin", ranked=False,
-                         sort_values=False):
+                         sort_values=False, count=True):
     start = (page - 1) * page_size if offset is None else offset
-    count = page_size if limit is None else limit
+    size = page_size if limit is None else limit
     if flow == spin_ep.KOC_TO_DHRUVA:          # KOC -> Dhruva: its rule over every live row (listed or not)
         rows = [r for r in WORKFLOW_ROWS if spin_ep.koc_reason(workflow_details(r)) and spin_ep.is_live(r["created_at"])]
     else:
@@ -144,8 +144,11 @@ def fake_list_spin_leads(_admin=None, page=1, page_size=50, search=None, sort=No
     if (search or "").strip():          # any field contains (any case), phone digits, branch city (as the SQL)
         term = search.strip().casefold()
         branch_ids = {str(i) for i in (filters or {}).get("search_branch_ids") or ()}
-        rows = [r for r in rows if any(term in str(v).casefold() for v in r.values() if v is not None)
-                or lead_filters.phone_matches(r.get("phone"), search) or str(r.get("branch_id")) in branch_ids]
+        skip = "additional_details.otherWeddingServices" if (filters or {}).get("search_skip_services") else None
+        service_keys = {str(k) for k in (filters or {}).get("search_service_keys") or ()}
+        rows = [r for r in rows if any(term in str(v).casefold() for k, v in r.items() if v is not None and k != skip)
+                or lead_filters.phone_matches(r.get("phone"), search) or str(r.get("branch_id")) in branch_ids
+                or str(r["id"]) in service_keys]
     if filters and filters.get("budget"):                        # exact budget value
         rows = [r for r in rows if str(r.get("additional_details.estimatedBudgetPerCard")) == str(filters["budget"])]
     if filters and filters.get("other_services"):                # Other wedding services contains (any case)
@@ -184,8 +187,8 @@ def fake_list_spin_leads(_admin=None, page=1, page_size=50, search=None, sort=No
         ranks = [(str(r["id"]), lead_filters.name_rank(r.get("name"), search or ""), spin_ep.to_naive_utc(r["created_at"]))
                  for r in rows]
         return {"ranked": ranks, "total": len(ranks)}
-    items = [{k: v for k, v in r.items() if k != "listed"} for r in rows[start:start + count]]
-    return {"columns": WORKFLOW_COLUMNS, "items": items, "total": len(rows),
+    items = [{k: v for k, v in r.items() if k != "listed"} for r in rows[start:start + size]]
+    return {"columns": WORKFLOW_COLUMNS, "items": items, "total": len(rows) if count else None,
             "page": page, "page_size": page_size, "branch_column": "branch_id"}
 
 
@@ -226,7 +229,7 @@ def fake_workflow_spin_rows(db):
         branch = branches.get(str(r["branch_id"])) if r.get("branch_id") is not None else None
         out.append((str(r["id"]), (branch or {}).get("city"), r.get("additional_details.pincode"), None,
                     (branch or {}).get("vendor_id"), is_gift_row(r), r["created_at"],
-                    r.get("additional_details.otherWeddingServices")))
+                    r.get("additional_details.otherWeddingServices"), r.get("branch_id")))
     return out
 
 

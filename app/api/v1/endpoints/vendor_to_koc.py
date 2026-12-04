@@ -21,13 +21,12 @@ from app.models.upload_already_known import ENTRY_BULK, ENTRY_MANUAL, FLOW_VTK
 from app.models.vendor import Vendor
 from app.models.vendor_to_koc import (
     LeadBulkCreate, LeadCreate, LeadUpdate, UpdateStatus, VendorCreate, VendorRead, VendorUpdate, VendorUserLink,
-    VendorToKocLead,
 )
 from app.services import periods
 from app.services import already_with_koc
 from app.services import also_in as also_in_service
 from app.services import notifications
-from app.services import whatsapp_alerts
+from app.services import shared_lead_alerts
 from app.services import lead_activity
 from app.core import response_cache
 from app.services.lead_filters import parse_quote
@@ -42,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 StatusFilter = Literal[
     "pending", "converted", "not_converted", "purchased_elsewhere", "purchased_with_us",
-    "will_call_back", "interested", "not_interested",
+    "will_call_back", "did_not_pick_call", "interested", "not_interested",
 ]
 SortField = Literal[
     "created_at", "updated_at", "lead_date", "name", "city", "phone", "vendor_name",
@@ -83,15 +82,11 @@ def _phone_ok(phone: str | None) -> bool:
     return phone is not None and PHONE_RE.match(phone) is not None
 
 
-def _queue_whatsapp(db: DbSession, vendor: Vendor, leads: list[VendorToKocLead], user: User) -> None:
-    """WhatsApp alert to the recipient list (app/services/whatsapp_alerts.py). It only queues; a
-    failure is logged and never fails adding the leads, which are already saved."""
-    try:
-        whatsapp_alerts.queue_vendor_leads(db, vendor=vendor, leads=leads, actor_user_id=user.id,
-                                           actor_name=user.name)
-    except Exception:
-        db.rollback()
-        logger.exception("Could not queue the WhatsApp alert for vendor %s", vendor.id)
+def _upload_summary(db: DbSession, vendor: Vendor, user: User, *, total: int, already: int, added: int) -> None:
+    """WhatsApp upload summary to the admin numbers and this vendor's (app/services/shared_lead_alerts.py).
+    It only queues, and never fails adding the leads, which are already saved."""
+    shared_lead_alerts.queue_upload_summary(db, flow=shared_lead_alerts.FLOW_VTK, vendor=vendor, total=total,
+                                            already=already, added=added, actor_user_id=user.id)
 
 
 # ── Upload preview ─────────────────────────────────────────────────────
@@ -191,7 +186,8 @@ def bulk_create_leads(body: LeadBulkCreate, db: DbSession, scope: VendorLogin):
         except Exception:
             db.rollback()
             logger.exception("Could not create vendor bulk-add notification")
-        _queue_whatsapp(db, vendor, saved, scope.user)
+    # Every upload, also when nothing was saved: rows sent, already with KOC, saved
+    _upload_summary(db, vendor, scope.user, total=len(body.leads), already=len(blocked), added=added)
     return {"added": added, "duplicates_skipped": duplicates, "already_with_koc": len(blocked),
             "failed": failed, "errors": errors}
 
@@ -212,6 +208,7 @@ def create_lead(body: LeadCreate, db: DbSession, scope: VendorLogin):
         already_with_koc.record(db, user_id=scope.user.id, flow=FLOW_VTK, vendor_id=vendor.id, entry=ENTRY_MANUAL,
                                 items=[(lead.name, body.model_dump(mode="json", exclude_unset=True,
                                                                    exclude={"vendor_id"}), match)])
+        _upload_summary(db, vendor, scope.user, total=1, already=1, added=0)
         raise HTTPException(status.HTTP_409_CONFLICT,
                             {"code": already_with_koc.STATUS, "message": already_with_koc.MESSAGE})
     try:
@@ -232,12 +229,7 @@ def create_lead(body: LeadCreate, db: DbSession, scope: VendorLogin):
     except Exception:
         db.rollback()
         logger.exception("Could not create vendor lead notification")
-    #_queue_whatsapp(db, vendor, [crud.get_lead(db, lead_id)[0]], scope.user)
-    try:
-        _queue_whatsapp(db, vendor, [crud.get_lead(db, lead_id)[0]], scope.user)
-    except Exception:
-        db.rollback()
-        logger.exception("Could not load the new lead for the WhatsApp alert")
+    _upload_summary(db, vendor, scope.user, total=1, already=0, added=1)
     return response
 
 

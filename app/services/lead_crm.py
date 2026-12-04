@@ -9,7 +9,9 @@ Who has a lead (vendor_set):
   1. main vendor(s): the manual ones (crm_lead_assignments "added"; legacy: crm_lead_meta.vendor_id
      on the vendor-less row) if any, otherwise the main automatic vendor:
        sheet     – the sheet's "leads shared" column names a vendor
-       branch    – spin leads: the vendor set on the lead's branch (store)
+       branch    – spin leads: the lead's branch (store) vendor: the branch vendor rule whose dates
+                   contain the lead's received date (crm_branch_vendor_rules), else the vendor set on
+                   the branch (or its area rules)
        suggested – the vendors' area rules (pincode / city), see Vendor
      spin only – the service condition: the automatic vendor is kept only when the lead's Other
      wedding services name one of the vendor's keywords (crm_vendor_service_conditions, edited by admins;
@@ -253,6 +255,7 @@ class LeadFacts:
     gift: bool = False
     received: datetime | None = None            # naive UTC: workflow created_at, or the upload's Created
     services: str | None = None                 # spin: the otherWeddingServices value ("A, B")
+    branch_id: int | str | None = None          # spin: the lead's branch (the branch vendor rules)
 
 
 # ── Service rule: which spin leads a vendor may get automatically ──────
@@ -352,11 +355,20 @@ class Book:
         self.names = user_names(session, (m.updated_by for c in self.copies.values() for m in c.values()))
 
     def main_vendor(self, facts: LeadFacts) -> tuple[Vendor | None, str | None]:
-        """The main automatic vendor: sheet, then branch, then the area rules (active vendors)."""
+        """The main automatic vendor: sheet, then branch, then the area rules (active vendors). Branch, spin:
+        the branch vendor rule containing the lead's received date (assignment_rules), else the branch's
+        own vendor (branch_vendor_id: crm_branches.vendor_id or its area rules)."""
         sheet = vendor_by_name(self.active, facts.sheet_vendor)
         if sheet:
             return sheet, "sheet"
-        branch = self.by_id.get(facts.branch_vendor_id) if facts.branch_vendor_id is not None else None
+        branch_vendor_id = facts.branch_vendor_id
+        if self.rules is not None and facts.branch_id is not None:
+            from app.services.assignment_rules import NO_RULE
+
+            ruled = self.rules.branch_vendor_id(facts.branch_id, facts.received)
+            if ruled is not NO_RULE:
+                branch_vendor_id = ruled
+        branch = self.by_id.get(branch_vendor_id) if branch_vendor_id is not None else None
         if branch is not None and branch.is_active:
             return branch, "branch"
         suggested = suggest_vendor(self.active, facts.location, facts.pincode)
@@ -469,7 +481,8 @@ def _rows(session: Session, model, source: str, keys: list[str] | None, order_by
 
 
 # Overall Update of a lead with several copies: the furthest one (converted if any vendor converted)
-STATUS_RANK = ("converted", "purchased_with_us", "interested", "will_call_back", "not_converted",
+STATUS_RANK = ("converted", "purchased_with_us", "interested", "will_call_back", "did_not_pick_call",
+               "not_converted",
                "purchased_elsewhere", "not_interested")
 
 
@@ -539,8 +552,12 @@ def _record(copies: list[LeadMeta]) -> Record | None:
 def records(session: Session, source: str, vendor_id: int | None = None) -> dict[str, Any]:
     """{lead key: CRM values}: overall (every copy of the lead merged: merge_copies), or with
     vendor_id only that vendor's copy. A lead without CRM details is missing (= Pending)."""
+    from app.core import request_memo
+
     if vendor_id is None:
         rows = _rows(session, LeadMeta, source, None)      # the same query as Book's (once per request)
+    elif request_memo.active():                            # GET: the cached table, this vendor's copies
+        rows = [m for m in _rows(session, LeadMeta, source, None) if m.copy_vendor_id == vendor_id]
     else:
         rows = session.exec(select(LeadMeta).where(LeadMeta.source == source,
                                                    LeadMeta.copy_vendor_id == vendor_id))
@@ -551,9 +568,14 @@ def records(session: Session, source: str, vendor_id: int | None = None) -> dict
 
 
 def hot_keys(session: Session, source: str, vendor_id: int | None = None) -> set[str]:
-    """Leads with a hot flag on any copy (vendor_id: on that vendor's copy)."""
+    """Leads with a hot flag on any copy (vendor_id: on that vendor's copy). GET requests: from the
+    whole table, kept until it changes (_rows)."""
+    from app.core import request_memo
     from app.models.hot_lead import CrmHotLead
 
+    if request_memo.active():
+        return {h.lead_key for h in _rows(session, CrmHotLead, source, None)
+                if vendor_id is None or h.vendor_id == vendor_id}
     query = select(CrmHotLead.lead_key).where(CrmHotLead.source == source)
     if vendor_id is not None:
         query = query.where(CrmHotLead.vendor_id == vendor_id)
@@ -599,6 +621,7 @@ def attach(
     gift: Callable[[dict], bool] | None = None,
     received: Callable[[dict], Any] | None = None,
     services: Callable[[dict], str | None] | None = None,
+    branch_id: Callable[[dict], Any] | None = None,
 ) -> list[dict]:
     """Return copies of `items`, each with its full "crm" object (the overall view and one entry per
     vendor; see for_viewer). One query per table for the whole page."""
@@ -614,7 +637,8 @@ def attach(
             facts = LeadFacts(str(k), location(item), pincode(item), sheet_vendor(item), branch_vendor(item),
                               bool(gift(item)) if gift is not None else False,
                               _naive_utc(received(item)) if received is not None else None,
-                              services(item) if services is not None else None)
+                              services(item) if services is not None else None,
+                              branch_id(item) if branch_id is not None else None)
             crm = book.crm(facts)
             marked = next(iter(book.hot.get(str(k), {}).values()), None)
             copy["follow_up_date"] = crm["follow_up_date"]
@@ -634,10 +658,11 @@ def crm_for_key(session: Session, source: str, lead_key: str, entries: list[tupl
 
 
 def facts_of(row: tuple) -> LeadFacts:
-    """rows: (lead_key, location, pincode, sheet_vendor[, branch_vendor_id[, is_gift[, received[, services]]]])."""
+    """rows: (lead_key, location, pincode, sheet_vendor[, branch_vendor_id[, is_gift[, received[, services
+    [, branch_id]]]]])."""
     return LeadFacts(str(row[0]), row[1], row[2], row[3], row[4] if len(row) > 4 else None,
                      bool(row[5]) if len(row) > 5 else False, _naive_utc(row[6]) if len(row) > 6 else None,
-                     row[7] if len(row) > 7 else None)
+                     row[7] if len(row) > 7 else None, row[8] if len(row) > 8 else None)
 
 
 def vendor_sets(session: Session, source: str, rows: Iterable[tuple]) -> dict[str, list[tuple[Vendor, str]]]:

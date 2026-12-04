@@ -293,7 +293,7 @@ class DashboardPeriodTest(ApiTestBase, unittest.TestCase):
                     "conversion_amount_count": converted_amount[0], "conversion_amount_total": converted_amount[1],
                     "quotes_count": quoted[0], "hot_count": hot_count,
                     # the other Update values (none here): with the ones above they add up to total
-                    "will_call_back": 0, "purchased_elsewhere": 0, "purchased_with_us": 0, "not_converted": 0}
+                    "will_call_back": 0, "did_not_pick_call": 0, "purchased_elsewhere": 0, "purchased_with_us": 0, "not_converted": 0}
 
         overview = self.overview(date_from="2026-11-10", date_to="2026-11-16")
         o = overview["outcomes"]

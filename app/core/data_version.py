@@ -44,6 +44,7 @@ WEDDING_PLANS = "crm_wedding_plans"
 VENDOR_TO_KOC = "crm_vendor_to_koc_leads"
 PARTNER_RULES = "crm_partner_rules"                   # spin partner rules (app/services/assignment_rules.py)
 SERVICE_CONDITIONS = "crm_vendor_service_conditions"  # spin vendor service conditions
+BRANCH_VENDOR_RULES = "crm_branch_vendor_rules"       # spin branch -> vendor rules with dates
 # Part of a table: crm_lead_meta's vendor-less rows (copy_vendor_id 0), only what the vendor rules
 # read (lead_crm.vendor_set: auto_assign = "Unassigned", the legacy manual vendor_id). A vendor
 # saving an Update on its own copy doesn't change it.
@@ -51,13 +52,13 @@ LEAD_META_BASE = "crm_lead_meta:base"
 PARTS = {LEAD_META_BASE: (LEAD_META, ("source", "lead_key", "copy_vendor_id", "auto_assign", "vendor_id"),
                           "copy_vendor_id = 0")}
 TRACKED = (SPIN_LEADS, KOC_LEADS, LEAD_META, LEAD_META_BASE, ASSIGNMENTS, HOT, VENDORS, BRANCHES, WHATSAPP,
-           WEDDING, WEDDING_PLANS, VENDOR_TO_KOC, PARTNER_RULES, SERVICE_CONDITIONS)
+           WEDDING, WEDDING_PLANS, VENDOR_TO_KOC, PARTNER_RULES, SERVICE_CONDITIONS, BRANCH_VENDOR_RULES)
 WORKFLOW = "workflow"                   # the workflow spin_lead table, as a version part
 
 # What each answer depends on (besides its own key)
 ASSIGNMENT_TABLES = (LEAD_META_BASE, ASSIGNMENTS, VENDORS, BRANCHES)
 SOURCE_TABLES = {
-    "spin": (SPIN_LEADS, *ASSIGNMENT_TABLES, PARTNER_RULES, SERVICE_CONDITIONS, WORKFLOW),
+    "spin": (SPIN_LEADS, *ASSIGNMENT_TABLES, PARTNER_RULES, SERVICE_CONDITIONS, BRANCH_VENDOR_RULES, WORKFLOW),
     "whatsapp": (WHATSAPP, *ASSIGNMENT_TABLES),
     "wedding": (WEDDING, *ASSIGNMENT_TABLES),
     "wedding_planner": (WEDDING_PLANS, *ASSIGNMENT_TABLES),
@@ -70,6 +71,9 @@ class _Unknown:
     """A version that equals nothing (not even itself as another instance): nothing is reused."""
 
     __slots__ = ()
+
+
+Unknown = _Unknown                      # for callers that check for it (sync_scheduler.warm_tick)
 
 
 def _table(name: str):

@@ -2,8 +2,8 @@
 
     total              leads counted
     pending            no Update yet (update_status empty, or no CRM details at all); an Update
-                       value outside STATUSES is counted here too, so the 8 counts below add up to total
-    interested, will_call_back, not_interested, purchased_elsewhere, purchased_with_us,
+                       value outside STATUSES is counted here too, so the 9 counts below add up to total
+    interested, will_call_back, did_not_pick_call, not_interested, purchased_elsewhere, purchased_with_us,
     converted, not_converted
                        leads with that Update (with pending: one count per Update value; their
                        sum is always total)
@@ -24,9 +24,9 @@ from sqlmodel import Session, select
 from app.models.lead_meta import LeadMeta
 
 # Every Update value, pending first: their counts add up to total
-STATUSES = ("pending", "interested", "will_call_back", "not_interested", "purchased_elsewhere",
+STATUSES = ("pending", "interested", "will_call_back", "did_not_pick_call", "not_interested", "purchased_elsewhere",
             "purchased_with_us", "converted", "not_converted")
-KEYS = ("total", "pending", "interested", "will_call_back", "not_interested", "purchased_elsewhere",
+KEYS = ("total", "pending", "interested", "will_call_back", "did_not_pick_call", "not_interested", "purchased_elsewhere",
         "purchased_with_us", "not_converted", "quoted_count", "quoted_total",
         "converted", "converted_pct", "conversion_count", "conversion_total", "payout_count", "payout_total")
 

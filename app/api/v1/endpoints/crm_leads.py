@@ -307,6 +307,7 @@ def _spin_flow_export(db, viewer, f, sort, order, format: str, flow: str) -> Res
     _check_cap(total)
     data = spin_ep.merged_page(db, 0, total, f.common.search, sort, order, f.branch, filters, use_cache=False,
                                flow=flow)
+    spin_ep.vendor_services_view(db, viewer, data, flow)   # vendor logins: only their services
     branches = list(branches_by_id(db).values())       # + the built-in stores, as the screen shows them
     return _export(flow, format, [*export_cols.spin_columns(data["columns"], branches), export_cols.HOT_COLUMN],
                    data["items"], viewer)

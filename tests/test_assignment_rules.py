@@ -122,7 +122,8 @@ class RulesApiBase(ServiceRuleBase):
 class FallbackAndSeedTests(RulesApiBase):
     def test_empty_tables_use_the_settings(self):
         data = self.call("GET")
-        self.assertEqual(data["fallback"], {"partner_rules": True, "service_conditions": True})
+        self.assertEqual(data["fallback"], {"partner_rules": True, "service_conditions": True,
+                                            "branch_vendor_rules": True})
         self.assertEqual(data["partner_rules"], [])
         sources = {c["vendor_name"]: (c["keywords"], c["source"]) for c in data["service_conditions"]}
         self.assertEqual(sources["RJ"], (["photography", "videography", "not interested"], "settings"))
@@ -135,7 +136,8 @@ class FallbackAndSeedTests(RulesApiBase):
                 mock.patch.object(settings, "WEDDING_GIFTS_VENDOR_NAME", "Nobody"):
             self.assertEqual(self.assigned(), TODAY)
             data = self.call("GET")
-        self.assertEqual(data["fallback"], {"partner_rules": False, "service_conditions": False})
+        self.assertEqual(data["fallback"], {"partner_rules": False, "service_conditions": False,
+                                            "branch_vendor_rules": True})
         self.assertEqual([(r["keyword"], r["vendor_name"], r["active_from"], r["active_to"], r["status"])
                           for r in data["partner_rules"]],
                          [(GIFT, "Kraftyz", "2026-11-21T00:00:00+05:30", None, "active")])

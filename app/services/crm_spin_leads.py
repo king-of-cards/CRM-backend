@@ -118,9 +118,12 @@ def _matches(lead: CrmSpinLead, search: str, branch: str | None, flt: dict) -> b
     if search:                                # as spin_leads._search_condition
         from app.services.lead_filters import phone_matches
 
-        texts = [_text(getattr(lead, c, None)) for c in _SEARCH_COLUMNS] + [_text(v) for v in _details(lead).values()]
+        skip = "otherWeddingServices" if flt.get("search_skip_services") else None   # vendors: own services only
+        texts = [_text(getattr(lead, c, None)) for c in _SEARCH_COLUMNS] + [
+            _text(v) for k, v in _details(lead).items() if k != skip]
         if not (any(_like(search, t) for t in texts) or phone_matches(getattr(lead, "phone", None), search)
-                or str(getattr(lead, "branch_id", None)) in (flt.get("search_branch_ids") or ())):
+                or str(getattr(lead, "branch_id", None)) in (flt.get("search_branch_ids") or ())
+                or lead.lead_key in (flt.get("search_service_keys") or ())):
             return False
     if branch not in (None, "") and str(lead.branch_id) != str(branch):
         return False

@@ -181,13 +181,26 @@ def update_vendor(vendor_id: int, body: VendorPatch, _: AdminUser, db: DbSession
 
 # ── Statistics ─────────────────────────────────────────────────────────
 def _spin_rows(db: Session) -> list[tuple]:
-    """(lead id, location, pincode, None, branch vendor id, is_gift, received, services) for every lead in spin:
+    """(lead id, location, pincode, None, branch vendor id, is_gift, received, services, branch id) for every
+    lead in spin:
     the live workflow rows (spin_leads.spin_filter) and the CRM's own (crm-<id>, any date, archived
     ones left out). services (the otherWeddingServices value) + received: the partner rules and service
-    conditions (app/services/assignment_rules.py). Loaded once per GET request."""
-    from app.core import request_memo
+    conditions (app/services/assignment_rules.py). GET requests: loaded once and kept until the CRM spin
+    leads, the branches or the workflow table change (data_version); other callers read it fresh."""
+    from app.core import data_version, request_memo
 
-    return list(request_memo.get(("vendors._spin_rows", db), lambda: _load_spin_rows(db)))
+    def load():
+        if not request_memo.active():
+            return _load_spin_rows(db)
+        return response_cache.get_versioned(
+            ("access", "vendors._spin_rows"),
+            lambda: data_version.version(db, SPIN_ROW_TABLES), lambda: tuple(_load_spin_rows(db)))
+
+    return list(request_memo.get(("vendors._spin_rows", db), load))
+
+
+# What _load_spin_rows reads: CRM spin leads, branches (city, vendor) and the workflow spin_lead table
+SPIN_ROW_TABLES = ("crm_spin_leads", "crm_branches", "workflow")
 
 
 def _load_spin_rows(db: Session) -> list[tuple]:
@@ -200,9 +213,9 @@ def _load_spin_rows(db: Session) -> list[tuple]:
         branch = branches.get(str(lead.branch_id)) if lead.branch_id is not None else None
         added.append((lead.lead_key, (branch or {}).get("city"), crm_spin_leads.pincode_of(lead), None,
                       (branch or {}).get("vendor_id"), crm_spin_leads.is_gift(lead), lead.created_at,
-                      crm_spin_leads.services_of(lead)))
+                      crm_spin_leads.services_of(lead), lead.branch_id))
     workflow = [(*r[:5], bool(r[5]) if len(r) > 5 else False, r[6] if len(r) > 6 else None,
-                 r[7] if len(r) > 7 else None)
+                 r[7] if len(r) > 7 else None, r[8] if len(r) > 8 else None)
                 for r in _workflow_spin_rows(db)]
     return workflow + added
 
@@ -249,6 +262,7 @@ def _workflow_spin_rows(db: Session) -> list[tuple]:
                     bool(r[4]),                     # gift lead
                     r[5] if sl._created_column(table) is not None else None,   # received (created_at)
                     r[6],                           # otherWeddingServices (service rule)
+                    r[3] if branch_expr is not None else None,   # branch id (branch vendor rules)
                 )
             )
         return out

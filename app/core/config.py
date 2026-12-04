@@ -106,6 +106,10 @@ class Settings(BaseSettings):
     # itself is re-read at most this often (seconds; 0 = on every request). The app's own changes
     # reset it at once.
     DATA_VERSION_REUSE_SECONDS: float = 3
+    # Background cache warm-up (app/services/sync_scheduler.warm_loop): checks the data versions every
+    # N seconds (at least 30) and rebuilds the vendor assignment map and the spin list's first page only
+    # when the data really changed; one server process at a time (MySQL GET_LOCK). 0 = off
+    CACHE_WARM_SECONDS: int = Field(default=30, ge=0)
     # FALLBACK ONLY, while the crm_vendor_service_conditions table has no rows (admins now edit the
     # conditions: /api/v1/assignment-rules): spin leads go AUTOMATICALLY to a vendor named here only when
     # the lead's Other wedding services name one of its services (case-insensitive, whole words, e.g.
@@ -121,11 +125,13 @@ class Settings(BaseSettings):
     WHATSAPP_ALERTS_ENABLED: bool = False
     KWIKENGAGE_BASE_URL: str = "https://api.kwikengage.ai/send-message/v2"
     KWIKENGAGE_API_KEY: str = ""   # secret: only in .env, never in Git
-    # Approved template ids (parameter order: app/services/whatsapp_alerts.py, vendor_alerts.py).
-    # Admins, when a vendor adds leads (Vendor -> KOC). Per lead: {{1}} vendor {{2}} date {{3}} lead
-    # name {{4}} phone. Bulk upload: {{1}} date {{2}} vendor {{3}} number of leads
-    KWIKENGAGE_LEAD_TEMPLATE_ID: str = ""
-    KWIKENGAGE_BULK_TEMPLATE_ID: str = ""
+    # Approved template ids (parameter order: app/services/shared_lead_alerts.py, vendor_alerts.py).
+    # Admins + the vendor, on every Vendor -> KOC / Dhruva -> KOC upload and single add: {{1}} vendor (or
+    # "Dhruva") {{2}} leads shared {{3}} already with KOC {{4}} uploaded to the CRM
+    KWIKENGAGE_UPLOAD_SUMMARY_TEMPLATE_ID: str = ""
+    # Admins + the vendor, when a shared lead's phone spins at a store: {{1}} vendor (or "Dhruva")
+    # {{2}} "<lead name>, <phone>" {{3}} branch {{4}} visit date
+    KWIKENGAGE_VISIT_TEMPLATE_ID: str = ""
     # Vendors, when a KOC -> Vendors lead is assigned to them. Per lead: {{1}} vendor {{2}} lead name
     # {{3}} phone {{4}} city {{5}} source {{6}} date. Summary: {{1}} date {{2}} vendor {{3}} number of
     # leads {{4}} per source (e.g. "Spin 3, Wedding 1")
@@ -137,8 +143,9 @@ class Settings(BaseSettings):
     KWIKENGAGE_TIMEOUT_SECONDS: float = Field(default=15, gt=0)
     # The background sender checks the queue this often; 0 = off
     WHATSAPP_WORKER_SECONDS: int = Field(default=15, ge=0)
-    # Looks for leads newly assigned to vendors (automatic rules) this often, and after each sheet
-    # sync; 0 = only the manual assignments and uploads alert (app/services/vendor_alerts.py)
+    # Looks for leads newly assigned to vendors (automatic rules) and for store visits of shared leads
+    # this often, and after each sheet sync; 0 = off: only the manual assignments and uploads alert
+    # (app/services/vendor_alerts.py, shared_lead_alerts.py)
     VENDOR_ALERT_SCAN_SECONDS: int = Field(default=120, ge=0)
     # Secret part of the delivery webhook URL given to KwikEngage:
     #   https://<your domain>/api/v1/whatsapp-alerts/webhook/delivery?token=<this>

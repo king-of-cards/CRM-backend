@@ -131,15 +131,22 @@ def sample_parameters(template: str, vendor_name: str) -> list[str]:
 
 def send_test(db: Session, number: VendorWhatsAppNumber, vendor: Vendor, template: str, actor_user_id: int,
               client=None) -> WhatsAppMessage:
-    """A sample vendor alert to one number, sent now (works while alerts are disabled). ValueError
+    """A sample alert to one vendor number, sent now (works while alerts are disabled). template: lead /
+    bulk (assignment alerts), upload_summary / visit (app/services/shared_lead_alerts.py). ValueError
     when the template id is not set."""
-    template_id = (settings.KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID if template == "lead"
-                   else settings.KWIKENGAGE_VENDOR_BULK_TEMPLATE_ID)
-    if not template_id:
-        raise ValueError(f"KWIKENGAGE_VENDOR_{'LEAD' if template == 'lead' else 'BULK'}_TEMPLATE_ID is not set")
-    return whatsapp_alerts.send_now(db, number, template_id, sample_parameters(template, vendor.name),
-                                    actor_user_id, client=client, recipient_type=RecipientType.VENDOR,
-                                    vendor_id=vendor.id)
+    if template in ("upload_summary", "visit"):
+        from app.services import shared_lead_alerts
+
+        template_id = shared_lead_alerts.template_id_for(template)
+        params = shared_lead_alerts.sample_parameters(template, vendor.name)
+    else:
+        template_id = (settings.KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID if template == "lead"
+                       else settings.KWIKENGAGE_VENDOR_BULK_TEMPLATE_ID)
+        if not template_id:
+            raise ValueError(f"KWIKENGAGE_VENDOR_{'LEAD' if template == 'lead' else 'BULK'}_TEMPLATE_ID is not set")
+        params = sample_parameters(template, vendor.name)
+    return whatsapp_alerts.send_now(db, number, template_id, params, actor_user_id, client=client,
+                                    recipient_type=RecipientType.VENDOR, vendor_id=vendor.id)
 
 
 # ── Leads: who they are and when they arrived ──────────────────────────
@@ -519,6 +526,17 @@ def _scan(db: Session) -> dict[str, dict]:
 
         result["new"] = _save_retrying(db, make, manual=False, trigger="scan", actor_user_id=None, now=now)
         logger.info("Vendor alerts scan: %s", result["new"])
+    # Store visits of leads shared with KOC (app/services/shared_lead_alerts.py), under the same lock
+    from app.services import shared_lead_alerts
+
+    try:
+        visits = shared_lead_alerts.scan_visits(db, now)
+    except Exception:  # noqa: BLE001
+        db.rollback()
+        logger.exception("Store visit alerts: scan failed")
+        visits = {}
+    if visits:
+        result["store_visit"] = visits
     return result
 
 
@@ -554,5 +572,6 @@ def ledger_out(row: VendorLeadAlert) -> dict:
 
 
 def baselines(db: Session) -> dict[str, dict]:
+    """Per source, when vendor alerts started (the store visit go-live is not one of them)."""
     return {b.source: {"started_at": whatsapp_alerts.iso(b.started_at), "pairs": b.pairs}
-            for b in db.exec(select(VendorAlertBaseline))}
+            for b in db.exec(select(VendorAlertBaseline)) if b.source in SOURCES}

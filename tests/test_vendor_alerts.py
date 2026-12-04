@@ -24,7 +24,7 @@ from app.services import kwikengage, vendor_alerts, whatsapp_alerts
 WA = f"{API}/whatsapp-alerts"
 SETTINGS = {
     "WHATSAPP_ALERTS_ENABLED": True, "KWIKENGAGE_API_KEY": "test-key",
-    "KWIKENGAGE_LEAD_TEMPLATE_ID": "lead_tpl", "KWIKENGAGE_BULK_TEMPLATE_ID": "bulk_tpl",
+    "KWIKENGAGE_UPLOAD_SUMMARY_TEMPLATE_ID": "upload_tpl", "KWIKENGAGE_VISIT_TEMPLATE_ID": "visit_tpl",
     "KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID": "vendor_lead_tpl", "KWIKENGAGE_VENDOR_BULK_TEMPLATE_ID": "vendor_bulk_tpl",
     "KWIKENGAGE_TEMPLATE_LANGUAGE": "en", "KWIKENGAGE_PHONE_FORMAT": "digits",
 }

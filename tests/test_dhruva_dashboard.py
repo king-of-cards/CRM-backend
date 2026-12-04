@@ -60,7 +60,7 @@ class DhruvaDashboardTest(DhruvaTestBase, unittest.TestCase):
                                      "quoted_total": 250000, "converted": 1, "converted_pct": 25.0,
                                      "conversion_count": 2, "conversion_total": 190000,
                                      "conversion_amount_count": 1, "conversion_amount_total": 180000,
-                                     "hot_count": 0, "pending": 1, "will_call_back": 0, "purchased_elsewhere": 0, "purchased_with_us": 0, "not_converted": 0,
+                                     "hot_count": 0, "pending": 1, "will_call_back": 0, "did_not_pick_call": 0, "purchased_elsewhere": 0, "purchased_with_us": 0, "not_converted": 0,
                                  "upcoming_30_days": 2, "quotes_count": 2})
         self.assertEqual(o["by_event_type"], [{"value": "wedding", "count": 2}, {"value": "engagement", "count": 1},
                                               {"value": "reception", "count": 1}])

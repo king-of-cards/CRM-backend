@@ -417,8 +417,10 @@ def parse_money(value: Any) -> int:
 
 
 def parse_update(value: Any) -> str | None:
-    """Update: a code (will_call_back) or its label (Will call back); empty / Pending -> None."""
-    from app.models.vendor_to_koc import STATUS_LABELS
+    """Update: a code (will_call_back) or its label (Will call back); empty / Pending -> None. Also
+    the spellings in vendor_to_koc.UPDATE_ALIASES ("Didnt pickup call", "Not reachable", "Switched
+    off" ... -> did_not_pick_call)."""
+    from app.models.vendor_to_koc import STATUS_LABELS, UPDATE_ALIASES
 
     text = norm_header(as_text(value))
     if text in ("", "pending"):
@@ -426,6 +428,8 @@ def parse_update(value: Any) -> str | None:
     for code, label in STATUS_LABELS.items():
         if code and text in (norm_header(code), norm_header(label)):
             return code
+    if text in UPDATE_ALIASES:
+        return UPDATE_ALIASES[text]
     raise Invalid("Unknown update; use " + ", ".join(l for l in STATUS_LABELS.values()))
 
 

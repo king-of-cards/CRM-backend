@@ -574,9 +574,10 @@ def _workflow_branch_counts(flow: str = SPIN) -> dict[str, int]:
         return {}
 
 
-def _search_condition(table, text_exprs: list, term: str, branch_expr, branch_ids) -> Any:
+def _search_condition(table, text_exprs: list, term: str, branch_expr, branch_ids, service_keys=None) -> Any:
     """WHERE part of a search: any visible text field contains the text (ILIKE, one bound parameter,
-    % _ / escaped); phone-like text: the phone's digits contain its digits; branch ids from the city."""
+    % _ / escaped); phone-like text: the phone's digits contain its digits; branch ids from the city;
+    service_keys: lead ids whose services the vendor sees contain it (vendor_services)."""
     pattern = bindparam("search_pattern", _like_pattern(term), type_=Text)
     parts = [e.ilike(pattern, escape=LIKE_ESCAPE) for e in text_exprs]
     digits = lead_filters.phone_term(term)
@@ -585,6 +586,9 @@ def _search_condition(table, text_exprs: list, term: str, branch_expr, branch_id
         parts.append(phone_digits.like(bindparam("search_phone", f"%{digits}%", type_=Text)))
     if branch_ids and branch_expr is not None:
         parts.append(branch_expr.in_([str(i) for i in branch_ids]))
+    workflow_keys = [str(k) for k in service_keys or () if not str(k).startswith("crm-")]
+    if workflow_keys:
+        parts.append(cast(list(table.primary_key.columns)[0], Text).in_(workflow_keys))
     return or_(*parts) if parts else false()
 
 
@@ -596,8 +600,7 @@ def _ranked_window(added: list, start: int, length: int, term: str, branch, filt
     together (lead_filters.name_rank, then newest), then [start, start + length). Returns (the page's
     CRM leads, the page's workflow rows as list_spin_leads gives them with "total" = every workflow
     match, the page's keys in order)."""
-    ranked = list_spin_leads(None, 1, 1, term, None, "asc", branch, filters or None, ranked=True,
-                             flow=flow)["ranked"]
+    ranked = _workflow_ranked(term, branch, filters, flow)
     entries = [(lead_filters.name_rank(getattr(lead, "name", None), term), to_naive_utc(lead.created_at),
                 lead.lead_key, lead) for lead in added]
     entries += [(rank, created, key, None) for key, rank, created in ranked]
@@ -611,7 +614,7 @@ def _window_page(window: list[tuple], workflow_total: int, flow: str):
     "total" = workflow_total, the page's keys in order)."""
     workflow_keys = [key for key, lead in window if lead is None]
     data = list_spin_leads(None, 1, max(1, len(workflow_keys)), None, None, "asc", None,
-                           {"ids_in": workflow_keys}, 0, len(workflow_keys), flow=flow)
+                           {"ids_in": workflow_keys}, 0, len(workflow_keys), flow=flow, count=False)
     data["total"] = workflow_total
     return [lead for _, lead in window if lead is not None], data, [key for key, _ in window]
 
@@ -627,19 +630,10 @@ def _sorted_window(added: list, start: int, length: int, sort: str, order: str, 
     leads sorted together by `sort` (crm_spin_leads.comparable; empty values last in both directions,
     then the higher / lower id), then [start, start + length). Returns as _window_page.
 
-    Every matching workflow lead's sort value is read (one light query); without filters it is cached
-    like the pages were (FRESH_SECONDS, refreshed in the background)."""
+    Every matching workflow lead's sort value is read (one light query) and cached: _workflow_values."""
     from app.services import crm_spin_leads
 
-    def load():
-        return list_spin_leads(None, 1, 1, None, sort, order, branch, filters or None, sort_values=True,
-                               flow=flow)["values"]
-
-    if filters or not use_cache:
-        values = load()
-    else:
-        values = response_cache.get(("spin", "sort-values", sort, branch or None, flow), load,
-                                    fresh=FRESH_SECONDS, stale=STALE_SECONDS)
+    values = _workflow_values(sort, branch, filters, flow, use_cache)
     entries = [(crm_spin_leads._sort_value(lead, sort), lead.lead_key, lead) for lead in added]
     entries += [(crm_spin_leads.comparable(value), key, None) for key, value in values]
     desc = order == "desc"
@@ -648,6 +642,52 @@ def _sorted_window(added: list, start: int, length: int, sort: str, order: str, 
     without = sorted((e for e in entries if e[0] is None), key=lambda e: (_key_number(e[1]), e[1]), reverse=desc)
     window = (with_value + without)[start:start + length]
     return _window_page([(key, lead) for _, key, lead in window], len(values), flow)
+
+
+def _filters_key(filters: dict | None) -> str:
+    """A short, stable fingerprint of the filters (they can hold hundreds of lead ids)."""
+    import hashlib
+    import json
+
+    return hashlib.sha1(json.dumps(filters or {}, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _workflow_cached(kind: tuple, filters: dict | None, load):
+    """GET requests: the answer of a workflow query kept until the workflow table changes
+    (data_version.WORKFLOW, re-read at most every DATA_VERSION_REUSE_SECONDS). The query's other inputs
+    (filters, including the lead ids the CRM filters and the viewer's visibility turned into, branch,
+    search, sort) are the key, so a change in the CRM's own data asks for another key. Other callers
+    (exports, scripts) query every time."""
+    from app.core import data_version, request_memo
+
+    if not request_memo.active():
+        return load()
+    return response_cache.get_versioned(("spin", "workflow-query", *kind, _filters_key(filters)),
+                                        lambda: data_version.version(None, (data_version.WORKFLOW,)), load)
+
+
+def _workflow_values(sort: str, branch, filters: dict | None, flow: str, use_cache: bool = True) -> list:
+    """[(lead id, sort value)] of every matching workflow lead. Without filters: the time-based cache the
+    first pages always had (FRESH_SECONDS, refreshed in the background); with filters: _workflow_cached.
+    The list and the stats share it."""
+    def load():
+        return list_spin_leads(None, 1, 1, None, sort, "asc", branch, filters or None, sort_values=True,
+                               flow=flow)["values"]
+
+    if not use_cache:
+        return load()
+    if not filters:
+        return response_cache.get(("spin", "sort-values", sort, branch or None, flow), load,
+                                  fresh=FRESH_SECONDS, stale=STALE_SECONDS)
+    return _workflow_cached(("sort-values", sort, branch or None, flow), filters, load)
+
+
+def _workflow_ranked(term: str, branch, filters: dict | None, flow: str) -> list:
+    """[(lead id, name rank, created)] of every workflow lead matching a search (_workflow_cached)."""
+    return _workflow_cached(
+        ("ranked", term, branch or None, flow), filters,
+        lambda: list_spin_leads(None, 1, 1, term, None, "asc", branch, filters or None, ranked=True,
+                                flow=flow)["ranked"])
 
 
 def default_sort() -> str:
@@ -677,6 +717,7 @@ def list_spin_leads(
     flow: str = SPIN,
     ranked: bool = False,
     sort_values: bool = False,
+    count: bool = True,
 ):
     """offset/limit override page/page_size (used to page after the CRM's own spin leads).
     flow: spin or koc_to_dhruva (which rows of spin_lead; see the module docstring).
@@ -685,6 +726,7 @@ def list_spin_leads(
     (merged_page ranks a search over workflow and CRM leads; see lead_filters.search_order).
     sort_values=True (needs sort): {"values": [(lead id as text, its sort value)] for every match, "total"}
     (merged_page sorts workflow and CRM leads together; see _sorted_window).
+    count=False: no count(*) ("total" None), for callers that know the total (_window_page).
 
     search: any case, partial, over the visible text fields; phone-like text also over the phone's
     digits (lead_filters.phone_term); and filters["search_branch_ids"]: leads of branches whose city
@@ -736,7 +778,8 @@ def list_spin_leads(
                 select_exprs.append(expr)
                 converters.append(_json_field_value)
                 sortable[f.name] = _json_sort_expr(table, f)
-                text_exprs.append(_json_text_expr(table, f))
+                if not ((filters or {}).get("search_skip_services") and f.key == GIFT_KEY):
+                    text_exprs.append(_json_text_expr(table, f))   # vendors: not their hidden services
             continue
         columns_meta.append({"name": col.name, "type": _type_name(col)})
         select_exprs.append(col)
@@ -763,7 +806,8 @@ def list_spin_leads(
     flt = filters or {}
     branch_name, branch_expr = _branch_field(table, json_fields)
     if term:
-        conditions.append(_search_condition(table, text_exprs, term, branch_expr, flt.get("search_branch_ids")))
+        conditions.append(_search_condition(table, text_exprs, term, branch_expr, flt.get("search_branch_ids"),
+                                            flt.get("search_service_keys")))
 
     # Branch filter: only leads from this store
     if branch not in (None, ""):
@@ -861,7 +905,7 @@ def list_spin_leads(
 
     try:
         with read_connection() as conn:
-            total = conn.execute(count_query).scalar_one()
+            total = conn.execute(count_query).scalar_one() if count else None
             rows = conn.execute(query).all()
     except SQLAlchemyError as exc:
         raise _db_error(exc, "query")
@@ -952,7 +996,29 @@ def filters_for(db, viewer, f: SpinFilters, flow: str = SPIN) -> dict:
         ids = search_branch_ids(db, c.search)
         if ids:
             flt["search_branch_ids"] = ids
+    if flow == SPIN:
+        _vendor_service_filters(db, viewer, flt, c.search)
     return flt
+
+
+def _vendor_service_filters(db, viewer, flt: dict, search: str | None) -> None:
+    """A vendor login (app/services/vendor_services.py): the Other services filter matches only what the
+    vendor sees of the value (lead ids instead of the text), and the search reads the Other wedding
+    services text only as the vendor sees it (search_skip_services + search_service_keys)."""
+    from app.services import vendor_services
+
+    view = vendor_services.view_for(db, vendor_services.restricted_vendor(viewer))
+    if view is None:
+        return
+    keys = set(flt["ids_in"]) if flt.get("ids_in") is not None else None
+    if flt.get("other_services"):
+        found = vendor_services.keys_matching(db, keys, view, flt.pop("other_services"))
+        keys = found if keys is None else keys & found
+        flt["ids_in"] = sorted(keys)
+    term = (search or "").strip()
+    if term:
+        flt["search_skip_services"] = True
+        flt["search_service_keys"] = sorted(vendor_services.keys_matching(db, keys, view, term))
 
 
 def search_branch_ids(db, text: str) -> list[str]:
@@ -1011,10 +1077,16 @@ def filter_options(viewer, db, flow: str = SPIN) -> dict:
     keys = visible if visible is not None else set(access.assignments(db, flow))
     out = {k: v for k, v in base.items() if not k.startswith("workflow_")}
     if flow == SPIN:                          # Other wedding services: each service with its lead count
-        services = dict(base.get("workflow_other_services", {}))
-        for lead in crm:
-            for service in split_services((lead.additional_details or {}).get(GIFT_KEY)):
-                services[service] = services.get(service, 0) + 1
+        from app.services import vendor_services
+
+        view = vendor_services.view_for(db, vendor_services.restricted_vendor(viewer))
+        if view is not None and visible is not None:      # vendors: what their own leads show
+            services = vendor_services.service_counts(db, set(visible), view)
+        else:
+            services = dict(base.get("workflow_other_services", {}))
+            for lead in crm:
+                for service in split_services((lead.additional_details or {}).get(GIFT_KEY)):
+                    services[service] = services.get(service, 0) + 1
         out["other_services"] = [{"value": s, "count": n}
                                  for s, n in sorted(services.items(), key=lambda kv: (-kv[1], kv[0].casefold()))]
     return {
@@ -1033,9 +1105,14 @@ def stats(viewer, db, f: SpinFilters, flow: str = SPIN) -> dict:
 
     filters = filters_for(db, viewer, f, flow)
     added = crm_spin_leads.matching(db, f.common.search, None, "asc", f.branch, filters, flow)
-    workflow = list_spin_leads(None, 1, 1, f.common.search, None, "asc", f.branch, filters or None, keys_only=True,
-                               flow=flow)
-    keys = [lead.lead_key for lead in added] + list(workflow["keys"])
+    # The workflow leads the list pages over: the same cached query as the list's (_workflow_values /
+    # _workflow_ranked), so stats and the first page cost one workflow query between them
+    term = (f.common.search or "").strip()
+    if term:
+        workflow_keys = [key for key, _, _ in _workflow_ranked(term, f.branch, filters, flow)]
+    else:
+        workflow_keys = [key for key, _ in _workflow_values(default_sort(), f.branch, filters, flow)]
+    keys = [lead.lead_key for lead in added] + workflow_keys
     from app.services import lead_crm
 
     return {"total": len(keys), "kpis": kpis.for_keys(db, flow, keys, lead_crm.viewer_copy(viewer))}
@@ -1060,7 +1137,25 @@ def list_page(viewer, db, f: SpinFilters, page: int, page_size: int, sort, order
     from app.services import lead_crm
 
     data["items"] = [lead_crm.for_viewer(i, viewer) for i in data["items"]]     # vendor logins: their own copy
+    vendor_services_view(db, viewer, data, flow)
     return {**data, "page": page, "page_size": page_size}
+
+
+def vendor_services_view(db, viewer, data: dict, flow: str = SPIN) -> None:
+    """Vendor logins (spin): each item's Other wedding services without the other vendors' services
+    (app/services/vendor_services.py). The list, the lead panel and the export. In place."""
+    from app.services import vendor_services
+
+    if flow != SPIN:
+        return
+    view = vendor_services.view_for(db, vendor_services.restricted_vendor(viewer))
+    if view is None:
+        return
+    names = [c["name"] for c in data.get("columns", []) if _norm_name(c["name"]) == _norm_name(GIFT_KEY)]
+    for item in data.get("items", []):
+        for name in names:
+            if name in item:
+                item[name] = vendor_services.visible(view, item[name])
 
 
 @router.get("/filter-options")
@@ -1160,6 +1255,7 @@ def merged_page(db, start: int, length: int, search, sort, order, branch, filter
         gift=gift_of if flow == SPIN else None,
         received=lambda i: i.get("created_at"),
         services=services_of if flow == SPIN else None,
+        branch_id=(lambda i: i.get(branch_key)) if branch_key else None,     # branch vendor rules (by date)
     )
     # The lead's branch (store), from the Branches page
     for item in items:

@@ -41,9 +41,10 @@ class LeadCrmUpdate(BaseModel):
     # Admins: "unassigned" = stays unassigned (no automatic rule ever assigns it); "automatic" = the
     # automatic rules again. Not together with vendor_id.
     assigned_to: Literal["unassigned", "automatic"] | None = None
-    # The same 7 values as Vendor -> KOC; null = Pending
+    # The same 8 values as Vendor -> KOC; null = Pending
     update_status: Literal["converted", "not_converted", "purchased_elsewhere", "purchased_with_us",
-                           "will_call_back", "interested", "not_interested"] | None = None
+                           "will_call_back", "did_not_pick_call", "interested",
+                           "not_interested"] | None = None
     quoted_date: date | None = None
     quoted_amount: int | None = Field(default=None, ge=0, le=MAX_AMOUNT)
     conversion_amount: int | None = Field(default=None, ge=0, le=MAX_AMOUNT)
@@ -69,7 +70,7 @@ class LeadCrmUpdate(BaseModel):
             if old:
                 raise ValueError(f"{' and '.join(old)} {'was' if len(old) == 1 else 'were'} replaced by "
                                  "update_status (converted, not_converted, purchased_elsewhere, purchased_with_us, "
-                                 "will_call_back, interested, not_interested or null)")
+                                 "will_call_back, did_not_pick_call, interested, not_interested or null)")
         return data
 
     @model_validator(mode="after")

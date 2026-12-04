@@ -29,6 +29,7 @@ from app.models.user import Role
 from app.models.vendor_to_koc import STATUS_LABELS
 from app.models.upload_already_known import ENTRY_BULK, ENTRY_MANUAL, FLOW_DHRUVA
 from app.services import already_with_koc
+from app.services import shared_lead_alerts
 from app.services import dhruva_import as parser
 from app.services import also_in as also_in_service
 from app.services import lead_filters, periods
@@ -83,6 +84,13 @@ def _log_created(db, row, user) -> None:
     lead_activity.log_action(db, source="dhruva", lead_key=str(row.id), action="created", field="lead",
                              old=None, new=row.name, actor_user_id=user.id, actor_name=user.name,
                              actor_role=user.role)
+
+
+def _upload_summary(db, user, *, total: int, already: int, added: int) -> None:
+    """WhatsApp upload summary ("Dhruva") to the admin numbers (app/services/shared_lead_alerts.py). It
+    only queues, and never fails adding the leads."""
+    shared_lead_alerts.queue_upload_summary(db, flow=shared_lead_alerts.FLOW_DHRUVA, vendor=None, total=total,
+                                            already=already, added=added, actor_user_id=user.id)
 
 
 def _upload_fields(user) -> tuple[str, ...]:
@@ -244,6 +252,7 @@ def bulk_create(body: DhruvaBulkCreate, db: DbSession, user: DhruvaUploader):
     lead_activity.log_actions(db, [{"source": "dhruva", "lead_key": str(i), "action": "created", "field": "lead",
                                     "old": None, "new": name} for i, name in saved],
                               actor_user_id=user.id, actor_name=user.name, actor_role=user.role)
+    _upload_summary(db, user, total=len(body.leads), already=len(blocked), added=added)
     return {"added": added, "duplicates_skipped": skipped, "already_with_koc": len(blocked), "failed": failed,
             "errors": errors, "ids": [i for i, _ in saved]}
 
@@ -270,10 +279,12 @@ def create_lead(body: DhruvaLeadCreate, db: DbSession, user: DhruvaSectionUser):
         already_with_koc.record(db, user_id=user.id, flow=FLOW_DHRUVA, vendor_id=None, entry=ENTRY_MANUAL,
                                 items=[(lead.name, body.model_dump(mode="json", exclude_unset=True,
                                                                    exclude={"allow_duplicate"}), match)])
+        _upload_summary(db, user, total=1, already=1, added=0)
         raise HTTPException(status.HTTP_409_CONFLICT,
                             {"code": already_with_koc.STATUS, "message": already_with_koc.MESSAGE})
     row = crud.create(db, lead, SOURCE_MANUAL, user.id)
     _log_created(db, row, user)
+    _upload_summary(db, user, total=1, already=0, added=1)
     return _serialize_lead(db, crud.get(db, row.id), user)
 
 
@@ -281,7 +292,7 @@ def create_lead(body: DhruvaLeadCreate, db: DbSession, user: DhruvaSectionUser):
 SortField = Literal["created_at", "updated_at", "sent_at", "event_date", "name", "venue", "event_type",
                     "update_status", "follow_up_date", "whatsapp_status"]
 StatusFilter = Literal["pending", "converted", "not_converted", "purchased_elsewhere", "purchased_with_us",
-                       "will_call_back", "interested", "not_interested"]
+                       "will_call_back", "did_not_pick_call", "interested", "not_interested"]
 
 
 @dataclass(frozen=True)

@@ -9,7 +9,8 @@ class Branch(SQLModel, table=True):
 
     vendor_id: the vendor that handles this store's leads (RJ for Chamrajpet, Phodeo for the
     other Bangalore stores, OHP elsewhere). Spin leads from a branch go to that vendor unless
-    someone assigns another vendor in the CRM.
+    someone assigns another vendor in the CRM. Dated branch vendor rules (crm_branch_vendor_rules,
+    app/services/assignment_rules.py) come first: this vendor is the fallback where no rule applies.
     """
     __tablename__ = "crm_branches"
 

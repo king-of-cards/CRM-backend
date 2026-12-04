@@ -10,7 +10,8 @@ Common parameters (every source):
   vendor_id (repeatable)      effective assignment (the "Assigned to" chip); admins only
   unassigned=true             no vendor; admins only (with vendor_id: either)
   update_status (repeatable)  converted | not_converted | purchased_elsewhere | purchased_with_us |
-                              will_call_back | interested | not_interested | pending (no update yet)
+                              will_call_back | did_not_pick_call | interested | not_interested |
+                              pending (no update yet)
   quote                       has | none | gt:<amount> | lt:<amount>      (quoted amount)
   conversion                  has | none | gt:<amount> | lt:<amount>      (conversion amount)
   origin (repeatable)         spin: workflow | added | imported; others: sheet | added | imported
@@ -37,7 +38,7 @@ from app.models.lead_meta import LeadMeta
 from app.services import access, periods
 
 UPDATE_VALUES = ("converted", "not_converted", "purchased_elsewhere", "purchased_with_us",
-                 "will_call_back", "interested", "not_interested")
+                 "will_call_back", "did_not_pick_call", "interested", "not_interested")
 UPDATE_FILTER_VALUES = (*UPDATE_VALUES, "pending")
 SHEET_ORIGINS = ("sheet", "added", "imported")
 SPIN_ORIGINS = ("workflow", "added", "imported")

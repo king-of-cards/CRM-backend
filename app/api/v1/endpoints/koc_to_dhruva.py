@@ -309,7 +309,8 @@ class KocCrmUpdate(BaseModel):
     """Send only what changes; null clears a field. No vendor: these leads are never assigned."""
     model_config = ConfigDict(extra="forbid")
     update_status: Literal["converted", "not_converted", "purchased_elsewhere", "purchased_with_us",
-                           "will_call_back", "interested", "not_interested"] | None = None
+                           "will_call_back", "did_not_pick_call", "interested",
+                           "not_interested"] | None = None
     notes: str | None = Field(default=None, max_length=5000, description="Additional comments")
     quoted_amount: int | None = Field(default=None, ge=0, le=MAX_AMOUNT)
     quoted_date: date | None = None

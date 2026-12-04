@@ -32,7 +32,7 @@ class LeadMeta(SQLModel, table=True):
     # False = never assigned automatically (sheet / branch / area rules): the lead stays
     # unassigned until an admin picks a vendor. Uploaded rows with an empty "Assigned to".
     auto_assign: bool = Field(default=True, sa_column_kwargs={"server_default": "1"})
-    # "Update": the same 7 values as Vendor -> KOC (app/models/vendor_to_koc.UpdateStatus); None = Pending
+    # "Update": the same 8 values as Vendor -> KOC (app/models/vendor_to_koc.UpdateStatus); None = Pending
     update_status: str | None = Field(default=None, max_length=30, index=True)
     quoted_date: date | None = None
     follow_up_date: date | None = None

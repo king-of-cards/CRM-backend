@@ -42,6 +42,9 @@ per-vendor access rules, and the CRM details endpoint `PUT /leads/{source}/{lead
 23. [Search in lead lists](#23-search-in-lead-lists)
 24. [Default order of the lists (newest first)](#24-default-order-of-the-lists-newest-first)
 25. [WhatsApp alerts to vendors](#25-whatsapp-alerts-to-vendors)
+26. [Vendor logins: other vendors' Other wedding services hidden](#26-vendor-logins-other-vendors-other-wedding-services-hidden)
+27. [Update "Did not pick call"](#27-update-did-not-pick-call)
+28. [Filtered lists: caching and the background warm-up](#28-filtered-lists-caching-and-the-background-warm-up)
 
 ---
 
@@ -247,7 +250,7 @@ them later with `PUT /leads/…/crm`. Each row's `values` carries them under the
 
 | Key | Label | Accepted | Rules |
 |---|---|---|---|
-| `update_status` | Update | a code (`will_call_back`) or its label (`Will call back`), any case; empty or `Pending` = Pending | Unknown value: row error |
+| `update_status` | Update | a code (`will_call_back`) or its label (`Will call back`), any case; empty or `Pending` = Pending. Also `Didnt pickup call`, `Did not pick`, `Not reachable`, `Non reachable`, `Switched off` (any case, punctuation ignored) = `did_not_pick_call` | Unknown value: row error |
 | `quoted_amount` | Quoted amount | rupees: `150000`, `1,50,000`, `₹1,50,000`, `1.5 lakh` | 0 to 10,00,00,000, else a row error |
 | `conversion_amount` | Conversion amount | same | same |
 
@@ -629,7 +632,8 @@ Notes:
 - Lead is the name only (empty when there is none), so a re-upload never saves a phone or Plan ID
   as a name. Countdown text ("in 36 days") isn't exported.
 - Update values: `Pending` (empty), `Converted`, `Not converted`, `Already purchased somewhere else`,
-  `Already purchased with us`, `Will call back`, `Interested`, `Not interested` (the Vendor → KOC labels).
+  `Already purchased with us`, `Will call back`, `Did not pick call`, `Interested`, `Not interested` (the
+  Vendor → KOC labels).
   They upload back, as do the amounts.
 
 **Formatting**
@@ -863,7 +867,7 @@ can't see.
 
 | Field | Admin | Vendor user of the assigned vendor | Other vendor users |
 |---|---|---|---|
-| `update_status` (`converted`, `not_converted`, `purchased_elsewhere`, `purchased_with_us`, `will_call_back`, `interested`, `not_interested`; `null` = Pending), `quoted_amount`, `quoted_date`, `conversion_amount` (rupees, 0–100,000,000) | ✔ | ✔ | **404** |
+| `update_status` (`converted`, `not_converted`, `purchased_elsewhere`, `purchased_with_us`, `will_call_back`, `did_not_pick_call`, `interested`, `not_interested`; `null` = Pending), `quoted_amount`, `quoted_date`, `conversion_amount` (rupees, 0–100,000,000) | ✔ | ✔ | **404** |
 | `vendor_id` / `vendor_ids` (one / several **active** vendors = manual; `null` / `[]` = automatic; see [section 19](#19-several-vendors-per-lead); an inactive vendor: **422** `This vendor is inactive; choose an active vendor.`; unknown: 404) | ✔ | **403** `Only an admin can assign leads.` | **404** |
 | `assigned_to`: `"unassigned"` (manual Unassigned: `vendor_id` cleared, `auto_assign = false`, no automatic rule ever assigns it, the vendor stops seeing it) or `"automatic"` (back to the automatic rules) | ✔ | **403** | **404** |
 | `notes` | ✔ | ✔ | **404** |
@@ -932,11 +936,11 @@ item's `crm` object has `auto_assign` (`false` for leads uploaded unassigned).
 
 ---
 
-**`GET /vendors/stats` (admin):** per vendor `leads` (and the same as `total`), `pending` and a count for each of the 7
+**`GET /vendors/stats` (admin):** per vendor `leads` (and the same as `total`), `pending` and a count for each of the 8
 update values (`converted`, `not_converted`, `purchased_elsewhere`, `purchased_with_us`,
-`will_call_back`, `interested`, `not_interested`), `quoted` / `quoted_value` (leads with a quote and
+`will_call_back`, `did_not_pick_call`, `interested`, `not_interested`), `quoted` / `quoted_value` (leads with a quote and
 their sum), `converted_value` (the sum of conversion amounts), `conversion_rate` (`converted` of
-`leads`, %) and `by_source`. The old `other` and `follow_up` counts are gone. `pending` and the 7
+`leads`, %) and `by_source`. The old `other` and `follow_up` counts are gone. `pending` and the 8
 counts add up to `total` (an unknown Update value counts as `pending`).
 
 ## 7. Limits
@@ -1046,7 +1050,7 @@ Every lead screen's stats and dashboards return a `kpis` object with the same co
 the same way over the leads they cover (`app/services/kpis.py`):
 
 ```json
-{"total": 120, "pending": 60, "interested": 14, "will_call_back": 10, "not_interested": 9,
+{"total": 120, "pending": 57, "interested": 14, "will_call_back": 10, "did_not_pick_call": 3, "not_interested": 9,
  "purchased_elsewhere": 12, "purchased_with_us": 5, "converted": 6, "not_converted": 4,
  "quoted_count": 11, "quoted_total": 1650000, "converted_pct": 5.0, "conversion_count": 5, "conversion_total": 720000}
 ```
@@ -1054,21 +1058,21 @@ the same way over the leads they cover (`app/services/kpis.py`):
 | Key | Meaning |
 |---|---|
 | `total` | Leads counted |
-| `pending` | No Update yet (Pending: `update_status` empty, or no CRM details at all). An Update value outside the 7 below (old data) is counted here too |
-| `interested`, `will_call_back`, `not_interested`, `purchased_elsewhere`, `purchased_with_us`, `converted`, `not_converted` | Leads with that Update. The four added on 2026-12-03 are `will_call_back`, `purchased_elsewhere`, `purchased_with_us` and `not_converted` |
+| `pending` | No Update yet (Pending: `update_status` empty, or no CRM details at all). An Update value outside the 8 below (old data) is counted here too |
+| `interested`, `will_call_back`, `did_not_pick_call`, `not_interested`, `purchased_elsewhere`, `purchased_with_us`, `converted`, `not_converted` | Leads with that Update. The four added on 2026-12-03 are `will_call_back`, `purchased_elsewhere`, `purchased_with_us` and `not_converted`; `did_not_pick_call` was added on 2026-12-04 ([section 27](#27-update-did-not-pick-call)) |
 | `quoted_count`, `quoted_total` | Leads with a quoted amount, and their sum (rupees) |
 | `converted_pct` | `converted`, % of `total`, 1 decimal, `null` with no leads |
 | `conversion_count`, `conversion_total` | Leads with a conversion amount, and their sum (rupees) |
 
-**They add up:** `pending + interested + will_call_back + not_interested + purchased_elsewhere +
-purchased_with_us + converted + not_converted = total`, in every block that has them:
+**They add up:** `pending + interested + will_call_back + did_not_pick_call + not_interested +
+purchased_elsewhere + purchased_with_us + converted + not_converted = total` (9 counts), in every block that has them:
 
 - every `kpis` (all list stats, `/analytics/overview` `kpis` and each `outcomes.<source>`,
   `/analytics/vendor-to-koc`, `/analytics/dhruva`, `/analytics/koc-to-dhruva`);
 - every `by_status` (Vendor → KOC and Dhruva stats, the Vendor → KOC, Dhruva and KOC → Dhruva
-  dashboards): the 8 keys, adding up to the block's `total` / `received`;
+  dashboards): the 9 keys, adding up to the block's `total` / `received`;
 - the Vendor → KOC dashboard's `per_vendor` rows and `dhruva` summary, and `GET /vendors/stats`
-  per vendor: each has `total` (= `leads` / `received`) and the 8 counts.
+  per vendor: each has `total` (= `leads` / `received`) and the 9 counts.
 
 A lead with several vendors counts once, with its overall Update ([Several vendors per
 lead](#19-several-vendors-per-lead)); a vendor login's numbers use its own copy. Already with KOC
@@ -1193,7 +1197,7 @@ leads, whatever they send.
 | `upcoming_days` | ✔ | ✔ | ✔ | ✔ | Event from today (IST) to today + N, N from 1 to 366 |
 | `vendor_id` (repeatable) | ✔ | ✔ | ✔ | ✔ | Assigned to, exactly as the "Assigned to" chip. **Admins only**; ignored for vendor users |
 | `unassigned=true` | ✔ | ✔ | ✔ | ✔ | No vendor. Admins only. With `vendor_id`: either |
-| `update_status` (repeatable) | ✔ | ✔ | ✔ | ✔ | `converted`, `not_converted`, `purchased_elsewhere`, `purchased_with_us`, `will_call_back`, `interested`, `not_interested`, `pending` (no update yet) |
+| `update_status` (repeatable) | ✔ | ✔ | ✔ | ✔ | `converted`, `not_converted`, `purchased_elsewhere`, `purchased_with_us`, `will_call_back`, `did_not_pick_call`, `interested`, `not_interested`, `pending` (no update yet) |
 | `quote` | ✔ | ✔ | ✔ | ✔ | Quoted amount: `has`, `none`, `gt:<amount>` (more than), `lt:<amount>` (less than), in rupees |
 | `conversion` | ✔ | ✔ | ✔ | ✔ | Conversion amount: same values as `quote` |
 | `origin` (repeatable) | `workflow`, `added`, `imported` | `sheet`, `added`, `imported` | same | same | Where the lead came from |
@@ -1312,7 +1316,7 @@ paths, shapes and rules. Base path: `/api/v1/vendor-to-koc`.
 | Duplicates | The same vendor's lead with the same phone and no conflicting name, date or city (any case and spacing; N/A-like = empty; a field empty on either side is ignored). The same phone with another filled name, date or city is a new lead. Duplicates are skipped in bulk and answer 409 for a single add. Only the phone is required; N/A-like name, date or city are empty. (Database: `migrations/2026-11-22_vtk_drop_vendor_phone_unique.sql` replaces the unique (vendor_id, phone) index.) |
 | Exported files | An export (CSV or Excel) uploads back unchanged: Name, Date, Phone and City are read, the other columns ignored, and its rows show as duplicates when that vendor's login uploads it (an admin's export too) |
 | Template example row | The template's example row, uploaded unchanged, is an error (`"This is the example row from the template; delete it"`) |
-| `update_status` | `null` (pending), `converted`, `not_converted`, `purchased_elsewhere`, `purchased_with_us`, `will_call_back`, `interested`, `not_interested` |
+| `update_status` | `null` (pending), `converted`, `not_converted`, `purchased_elsewhere`, `purchased_with_us`, `will_call_back`, `did_not_pick_call`, `interested`, `not_interested` |
 | `source` | `bulk_upload` or `manual` |
 
 ### Endpoints
@@ -1403,8 +1407,8 @@ cached per viewer, period and source selection.
 | `previous_received` | admin | Leads in the previous period |
 | `pending`, `converted`, `converted_pct`, `purchased_with_us` | all | Over the period's leads (`converted_pct` of `received`, 1 decimal) |
 | `by_status` | all | `pending` plus every status; adds up to `received` |
-| `per_vendor` | admin | `[{vendor_id, vendor_name, is_active, leads, total (= leads), pending, interested, will_call_back, not_interested, purchased_elsewhere, purchased_with_us, converted, not_converted, converted_pct, average_days_to_update}]` (the 8 counts add up to `total`) for **every active vendor** (zeros, and `null` rates, when it has no leads in the period) plus inactive vendors with leads in the period (`is_active: false`); most leads first, then by name. `average_days_to_update` is the average days from `created_at` to `status_updated_at`, over leads with a status |
-| `dhruva` | admin | Dhruva as a partner: `{received, total (= received), pending, interested, will_call_back, not_interested, purchased_elsewhere, purchased_with_us, converted, not_converted}` over the Dhruva → KOC leads received in the period (archived left out; `pending` = no Update; the 8 counts add up to `total`) |
+| `per_vendor` | admin | `[{vendor_id, vendor_name, is_active, leads, total (= leads), pending, interested, will_call_back, did_not_pick_call, not_interested, purchased_elsewhere, purchased_with_us, converted, not_converted, converted_pct, average_days_to_update}]` (the 9 counts add up to `total`) for **every active vendor** (zeros, and `null` rates, when it has no leads in the period) plus inactive vendors with leads in the period (`is_active: false`); most leads first, then by name. `average_days_to_update` is the average days from `created_at` to `status_updated_at`, over leads with a status |
+| `dhruva` | admin | Dhruva as a partner: `{received, total (= received), pending, interested, will_call_back, did_not_pick_call, not_interested, purchased_elsewhere, purchased_with_us, converted, not_converted}` over the Dhruva → KOC leads received in the period (archived left out; `pending` = no Update; the 9 counts add up to `total`) |
 | `funnel` | all | `{received, updated (has a status), engaged (interested, will call back or converted), converted}`; `purchased_with_us` is separate |
 | `top_cities`, `top_cities_sources`, `top_cities_no_city`, `top_cities_no_city_by_source`, `by_source` | admin | Top cities covers the period's leads of the selected `sources` (default Vendor → KOC only, every vendor); `top_cities_sources` lists the sources included |
 | `latest` | admin | The 6 newest leads of the period (lead objects) |
@@ -1517,7 +1521,7 @@ path: `/api/v1/dhruva`. Hot stars use `crm_hot_leads` with `source="dhruva"` and
 | `follow_up_notes` | Follow-up notes | Text (line breaks kept) ≤ 5,000 |
 | `comments` | Comments | Text (line breaks kept) ≤ 5,000 (column `additional_comments`) |
 | `needs_intervention` | Needs Dhruva intervention | Yes / No (`true` / `false` in the API); empty = No |
-| `update_status` | Update | The Spin dropdown: a key (`will_call_back`) or its label (`Will call back`), any case; empty / `Pending` = none (`null`) |
+| `update_status` | Update | The Spin dropdown: a key (`will_call_back`) or its label (`Will call back`), any case; empty / `Pending` = none (`null`). `Didnt pickup call`, `Did not pick`, `Not reachable`, `Non reachable`, `Switched off` = `did_not_pick_call` |
 | `quoted_amount`, `conversion_amount` | Quoted amount, Conversion amount | Rupees: `150000`, `1,50,000`, `₹1,50,000`, `1.5 lakh`; ≤ 10,00,00,000 |
 | `follow_up_date` | Follow-up date | `2026-11-25`, `25-11-2026` or `25 Nov 2026` |
 | `sent_at` | — | **Set by the CRM** when the lead is added or uploaded (the upload time); never edited (sent: 422), not in the template |
@@ -1854,6 +1858,8 @@ there were none (the old migration was never applied, and it was deleted).
 - `GET /spin-leads/filter-options` adds `other_services`: `[{value, count}]`, each individual
   service (values split on commas) with its number of leads, most common first. The options are the
   values actually present in the data (workflow rows and CRM spin leads), never a fixed list.
+- Vendor logins don't see, filter or search other vendors' services
+  ([section 26](#26-vendor-logins-other-vendors-other-wedding-services-hidden)).
 
 ### Filling from Spin game
 
@@ -2313,21 +2319,57 @@ migration and refuses to run after it.
 
 ## 20. WhatsApp alerts (KwikEngage)
 
-When a **vendor login adds Vendor → KOC leads** (`POST /vendor-to-koc/leads` or
-`POST /vendor-to-koc/leads/bulk`), every **active** number on the recipient list gets a WhatsApp
-template message through KwikEngage:
+Two WhatsApp template messages about leads **shared with KOC** (Vendor → KOC and Dhruva → KOC) go to
+every **active admin number** (the recipient list below) and, for Vendor → KOC, to that **vendor's
+active numbers** when its alerts switch is on ([section 25](#25-whatsapp-alerts-to-vendors)). Vendors
+also get their own alerts when KOC → Vendors leads are assigned to them (section 25).
 
-| What was saved | Template | Parameters |
-|---|---|---|
-| One lead (manual add, or an upload that saved exactly one) | `KWIKENGAGE_LEAD_TEMPLATE_ID` | {{1}} vendor · {{2}} date added (IST, "26 Nov 2026") · {{3}} lead name · {{4}} lead phone |
-| Several leads in one upload | `KWIKENGAGE_BULK_TEMPLATE_ID` | {{1}} date added · {{2}} vendor · {{3}} number of leads |
+**1. Upload summary** (`KWIKENGAGE_UPLOAD_SUMMARY_TEMPLATE_ID`, template `vendor_already_present_leads`,
+message kind `upload_summary`), after every upload and single add:
+`POST /vendor-to-koc/leads/bulk`, `POST /vendor-to-koc/leads`, `POST /dhruva/leads/bulk`, `POST /dhruva/leads`.
 
-Vendors get their own alerts when leads are assigned to them: [section 25](#25-whatsapp-alerts-to-vendors).
+| | Value |
+|---|---|
+| {{1}} | The vendor's name, or `Dhruva` |
+| {{2}} | Leads shared: every row sent in the upload (invalid and duplicate rows included); 1 for a single add |
+| {{3}} | Already with KOC (not saved, [section 21](#21-already-with-koc-upload-check)) |
+| {{4}} | Uploaded to the CRM (saved) |
 
-Missing values are sent as `-` (WhatsApp rejects empty parameters). Duplicates that were skipped don't
-count. Admin-added leads and Dhruva leads send nothing.
+Sent even when nothing was saved. A single add sends it when the lead was saved (`1, 0, 1`) or is already
+with KOC (`1, 1, 0`); a 409 duplicate or a 422 sends nothing. Who: Vendor → KOC → the vendor's numbers +
+the admin numbers; Dhruva → KOC (whoever adds it) → the admin numbers.
 
-The vendor's request only **queues** the messages (`crm_whatsapp_messages`); a background worker sends
+**2. Store visit** (`KWIKENGAGE_VISIT_TEMPLATE_ID`, template `vendor_lead_visited_store1`, message kind
+`store_visit`): a spin workflow row (every row with a phone counts as a visit) whose phone (last 10
+digits) matches a Vendor → KOC lead, or any phone of a Dhruva → KOC lead, **shared before the visit**
+(share date: the Vendor → KOC lead's `created_at`, the Dhruva lead's `sent_at`).
+
+| | Value |
+|---|---|
+| {{1}} | The vendor's name, or `Dhruva` |
+| {{2}} | `<lead name>, <phone>` (the shared lead's name, 10-digit phone), or just `<phone>` when it has no name |
+| {{3}} | The visit's branch name; `our store` when unknown |
+| {{4}} | The visit date (IST, "4 Dec 2026") |
+
+- Found by the alert scan (every `VENDOR_ALERT_SCAN_SECONDS`, default 120; section 25), which reads
+  only workflow rows created after go-live and in the last 7 days.
+- **Go-live:** the first scan after deployment stores the time (`/status` → `store_visit_alerts_started`);
+  earlier visits never alert.
+- **Once per (visit, vendor or Dhruva, phone)**, through the ledger `crm_store_visit_alerts` (unique key):
+  a vendor that shared the same phone twice gets one message per visit. A phone shared by two vendors
+  alerts each of them (and the admins once per vendor).
+- **Activity:** `Visited <branch> on <date>` (action and field `store_visit`, by `System`) is logged on
+  every matching shared lead, whether or not a message was sent. Vendor logins see it on their own leads.
+- Who: Vendor → KOC → the vendor's numbers (when switched on) + the admin numbers; Dhruva → KOC → the
+  admin numbers. Ledger states: `alerted`, `alerts_off` (alerts disabled), `no_template`, `vendor_off`
+  (the vendor is switched off and no admin number is active), `no_numbers` (nobody to send to).
+  **No backlog:** a visit recorded while alerts were disabled or the template was not set is never sent later.
+
+No parameter is ever empty (a missing value is sent as `-`). These two replace the old admin per-lead
+and bulk alerts (`KWIKENGAGE_LEAD_TEMPLATE_ID`, `KWIKENGAGE_BULK_TEMPLATE_ID` are no longer read; old
+log rows keep the kinds `vendor_lead` / `vendor_bulk`).
+
+Requests only **queue** the messages (`crm_whatsapp_messages`); a background worker sends
 them within `WHATSAPP_WORKER_SECONDS` (default 15). Adding leads never waits for, or fails because of,
 KwikEngage. Network errors, timeouts, 429 and 5xx are retried after 30 s, 2 min, 10 min and 30 min
 (5 attempts); other errors (bad template, number or API key) fail at once. Messages older than 90 days
@@ -2337,19 +2379,25 @@ Admins: everything. View-only: the GETs. Vendor and Dhruva logins: 403.
 
 | Method & path | What it does |
 |---|---|
-| `GET /whatsapp-alerts/status` | Settings check: `enabled`, `api_key_set` (the key is never returned), template ids, `language`, `phone_format`, `worker_seconds`, `active_recipients`, `pending_messages`, `failed_messages`; for vendors: `vendor_lead_template_id`, `vendor_bulk_template_id`, `vendor_scan_seconds`, `vendor_new_lead_days` (7), `active_vendor_numbers`, `vendors_alerts_off`, `vendor_alerts_started` (`{source: {started_at, pairs}}`, see section 25) |
+| `GET /whatsapp-alerts/status` | Settings check: `enabled`, `api_key_set` (the key is never returned), `upload_summary_template_id`, `visit_template_id`, `language`, `phone_format`, `worker_seconds`, `active_recipients`, `pending_messages`, `failed_messages`, `store_visit_alerts_started`, `store_visit_days` (7); for vendors: `vendor_lead_template_id`, `vendor_bulk_template_id`, `vendor_scan_seconds`, `vendor_new_lead_days` (7), `active_vendor_numbers`, `vendors_alerts_off`, `vendor_alerts_started` (`{source: {started_at, pairs}}`, see section 25) |
 | `GET /whatsapp-alerts/recipients` | `[{id, name, phone, is_active}]`, by name. `phone` is E.164 (`+919845012345`) |
 | `POST /whatsapp-alerts/recipients` | Body `{name, phone, is_active?}`. Any Indian format or `+<country code>…`. 201; 422 bad number; 409 already on the list. Logged (`added`) |
 | `PATCH /whatsapp-alerts/recipients/{id}` | Body: any of `{name, phone, is_active}`; only the fields sent change. `is_active: false` pauses a number without removing it. 409 if the new number is already on the list. Logged with before / after: `paused` / `resumed` when only `is_active` changed, else `edited`; nothing changed = nothing logged |
 | `DELETE /whatsapp-alerts/recipients/{id}` | 204. Messages already queued for it are still sent. Logged (`removed`, with the old values) |
-| `GET /whatsapp-alerts/messages` | `?status=pending\|sending\|sent\|failed&recipient_type=admin\|vendor&vendor_id=&kind=&page=&page_size=`, newest first. Each item: `id, kind (vendor_lead / vendor_bulk / vendor_assigned / vendor_assigned_bulk / test), recipient_type (admin / vendor), status, recipient_name, to_phone, template_id, parameters, source, lead_id, lead_key, lead_count, vendor_id, attempts, next_attempt_at, last_error, provider_status_code, provider_response, provider_message_id, created_at, sent_at` |
+| `GET /whatsapp-alerts/messages` | `?status=pending\|sending\|sent\|failed&recipient_type=admin\|vendor&vendor_id=&kind=&page=&page_size=`, newest first. Each item: `id, kind (upload_summary / store_visit / vendor_assigned / vendor_assigned_bulk / test; older rows: vendor_lead / vendor_bulk), recipient_type (admin / vendor), status, recipient_name, to_phone, template_id, parameters, source, lead_id, lead_key, lead_count, vendor_id, attempts, next_attempt_at, last_error, provider_status_code, provider_response, provider_message_id, created_at, sent_at` |
 | `POST /whatsapp-alerts/messages/{id}/retry` | Failed messages only (else 409): back to the queue with fresh attempts |
-| `POST /whatsapp-alerts/test` | Body `{recipient_id, template: "lead" \| "bulk"}`. Sends sample values **now** and returns the message (with KwikEngage's answer). Works while alerts are disabled. 400 if the API key or template id is missing. Logged (`test`, with the result) |
+| `POST /whatsapp-alerts/test` | Body `{recipient_id, template: "upload_summary" \| "visit"}` (default `upload_summary`). Sends sample values **now** and returns the message (with KwikEngage's answer). Works while alerts are disabled. 400 if the API key or template id is missing. Logged (`test`, with the result) |
 | `GET /whatsapp-alerts/log` | The change log of both number lists and the vendor switches: `?kind=admin_number\|vendor_number\|vendor_alerts&vendor_id=&number_id=&page=&page_size=`, newest first. Each item: `id, kind, action (added / edited / paused / resumed / removed / test / alerts_on / alerts_off), number_id, vendor_id, before, after, actor_user_id, actor_name, created_at`. `before` / `after` are `{id, name, phone, is_active[, vendor_id]}` (a switch: `{alerts_enabled}`; a test's `after` adds `template, message_id, status, error`) |
+
+| `GET /whatsapp-alerts/store-visit-alerts` | The store visit ledger: `?flow=vendor_to_koc\|dhruva&vendor_id=&state=&page=&page_size=`, newest first. Each item: `id, visit_id, flow, vendor_id (null for Dhruva), phone, lead_ids, branch, visited_at, state, message_id, message_count, created_at` |
+
+In the message log, a store visit's `lead_key` is the workflow visit id and `lead_id` a matching shared
+lead; an upload summary's `lead_count` is {{2}}.
 
 `sent` means KwikEngage accepted the message (HTTP 2xx), not that WhatsApp delivered it.
 
-Schema: the app creates the tables (`create_all`); the vendor additions: `migrations/2026-12-04_vendor_whatsapp.sql`.
+Schema: the app creates the tables (`create_all`); the vendor additions: `migrations/2026-12-04_vendor_whatsapp.sql`,
+then the store visit ledger: `migrations/2026-12-04_store_visit_alerts.sql`.
 Settings: `.env.example`.
 
 ---
@@ -2455,8 +2503,9 @@ Schema: `migrations/2026-12-03_already_with_koc.sql`. Settings: `.env.example`.
 
 ## 22. Spin assignment rules
 
-Admins edit two kinds of rules for **spin** leads in the CRM (they replace the `.env` settings
-`WEDDING_GIFTS_VENDOR_NAME` / `WEDDING_GIFTS_FROM` and `SPIN_VENDOR_SERVICES`):
+Admins edit three kinds of rules for **spin** leads in the CRM (the first two replace the `.env`
+settings `WEDDING_GIFTS_VENDOR_NAME` / `WEDDING_GIFTS_FROM` and `SPIN_VENDOR_SERVICES`; the third gives
+the Branches page vendors dates):
 
 - **Partner rules** (`crm_partner_rules`): a spin lead whose Other wedding services
   (`otherWeddingServices`) contains the rule's **keyword** (any case, anywhere in the text) and whose
@@ -2470,6 +2519,14 @@ Admins edit two kinds of rules for **spin** leads in the CRM (they replace the `
   keywords (any case, whole words: `photography` matches `Photography & Videography`). `[]` = never
   automatically. No condition = every spin lead its rules give it. Otherwise the lead gets **no**
   automatic vendor (no fall-through), as described in [section 19](#spin-service-rule).
+- **Branch vendor rules** (`crm_branch_vendor_rules`): a spin lead's **branch vendor** is the vendor of
+  its branch's rule whose dates contain the lead's **received date**: `active_from` included
+  (`null` = from the beginning), `active_to` excluded (`null` = no end). One rule per branch at any
+  time. The rule's vendor is then the lead's automatic main vendor (`vendor_source: "branch"`), so the
+  service condition still applies and partners are still added. No rule for the branch and date (or no
+  received date): the vendor picked on the Branches page (`crm_branches.vendor_id`), else the area
+  rules, as before. An inactive rule vendor: the area rules (as an inactive Branches page vendor).
+  A change from a date never moves leads received before it.
 
 Manual choices still win ([section 19](#who-has-a-lead)): manual vendors replace the automatic one but
 partners are still added; a vendor removed from a lead never comes back from a rule; Unassigned leads
@@ -2484,10 +2541,18 @@ for leads received before the end; to take a partner off older leads, edit the r
 `GET /assignment-rules`). The first change to an empty table first copies its settings into rows
 (logged with `"copied_from_settings": true`), so that change alters only what it names. Ended rules
 and removed conditions keep their rows, so the settings never come back.
+Branch vendor rules: while a branch has no rule, its Branches page vendor applies (`fallback.branch_vendor_rules`
+is `true` while the table has no rows at all).
 Migration `migrations/2026-12-03_assignment_rules.sql` creates the tables and seeds today's behaviour:
 Kraftyz for `Wedding Gifts & Return Gifts` from 2026-11-21 00:00 India time, open-ended; Phodeo / OHP:
 `photography`, `videography`; RJ: those and `not interested`. Checked on production data (2026-12-03):
 all 2,123 spin leads get the same vendors as with the settings.
+Migration `migrations/2026-12-04_branch_vendor_rules.sql` creates `crm_branch_vendor_rules` and seeds:
+every branch one open-ended rule with its current vendor (Chamrajpet RJ; Hoodi, Jayanagar, Bommasandra
+Phodeo; Hyderabad ×2, Visakhapatnam, Hubballi, Mysore, Chitradurga OHP), except **HSR Layout** and
+**Sahakar Nagar**: Phodeo until **5 Dec 2026 00:00 India time**, **OHP** from then. Checked on
+production data (2026-12-04): all 2,155 spin leads (all received before 5 Dec) keep exactly their
+vendors (RJ 414, Phodeo 635, OHP 732, Kraftyz 138).
 
 **Who:** admins read and change; view-only logins read (writes: 403); vendor and Dhruva logins: 403.
 
@@ -2498,7 +2563,7 @@ respected); answers give `"2026-11-21T00:00:00+05:30"`. Stored as UTC.
 
 | Method | Path | Who | What |
 |---|---|---|---|
-| GET | `` | admin, view-only | everything: `{partner_rules, service_conditions, fallback: {partner_rules, service_conditions}}` |
+| GET | `` | admin, view-only | everything: `{partner_rules, service_conditions, branch_vendor_rules, fallback: {partner_rules, service_conditions, branch_vendor_rules}}` |
 | GET | `/vendors/{vendor_id}` | admin, view-only | the same, for one vendor (404: unknown vendor) |
 | GET | `/partner-rules?vendor_id=&status=all\|active\|upcoming\|ended` | admin, view-only | partner rules, by keyword, vendor and start |
 | POST | `/partner-rules` | admin | create (201) |
@@ -2508,6 +2573,10 @@ respected); answers give `"2026-11-21T00:00:00+05:30"`. Stored as UTC.
 | PUT | `/service-conditions/{vendor_id}` | admin | set one vendor's keywords |
 | DELETE | `/service-conditions/{vendor_id}` | admin | remove one vendor's condition |
 | PUT | `/service-conditions` | admin | several vendors at once, all or nothing |
+| GET | `/branch-vendor-rules?branch_id=&vendor_id=&status=all\|active\|upcoming\|ended` | admin, view-only | branch vendor rules, by branch and start |
+| POST | `/branch-vendor-rules` | admin | create (201) |
+| PATCH | `/branch-vendor-rules/{id}` | admin | change the fields sent |
+| POST | `/branch-vendor-rules/{id}/end` | admin | end now |
 | GET | `/log?page=&page_size=&kind=&vendor_id=` | admin, view-only | the change log, newest first |
 
 #### Partner rules
@@ -2559,12 +2628,54 @@ respected); answers give `"2026-11-21T00:00:00+05:30"`. Stored as UTC.
 - Bulk: each vendor at most once (422); if any item is invalid nothing is saved. Vendors not listed are
   unchanged. Setting the same keywords again is not logged.
 
+#### Branch vendor rules
+
+```json
+// POST /branch-vendor-rules   (unknown fields: 422)
+{"branch_id": 2, "vendor_id": 3,
+ "active_from": "2026-12-05T00:00",          // optional, default: now
+ "active_to": null,                           // optional, null = no end
+ "from_beginning": false}                     // true: no start (every lead received before active_to)
+
+// answer (also each item of GET /branch-vendor-rules)
+{"id": 9, "branch_id": 2, "branch_name": "HSR Layout", "vendor_id": 3, "vendor_name": "OHP",
+ "vendor_is_active": true, "active_from": "2026-12-05T00:00:00+05:30",   // null = from the beginning
+ "active_to": null, "status": "upcoming",    // upcoming | active | ended
+ "created_by": 1, "created_at": "...+05:30", "updated_by": 1, "updated_at": "...+05:30"}
+```
+
+- Unknown branch, unknown or inactive vendor, `active_to` not after `active_from`: 422.
+- **Overlaps:** 409 when another rule of the same branch has dates that overlap (whatever its vendor;
+  back-to-back is fine). To change a branch's vendor from a date, end or shorten the current rule
+  (`PATCH {"active_to": ...}`) and add the new one, or use the Branches page (from now).
+- `PATCH`: any of `vendor_id`, `active_from` (`null` = from the beginning), `active_to` (`null` = no
+  end); `vendor_id: null` or `{}`: 422. The branch can't change (end the rule, add another).
+- `POST /{id}/end`: `active_to` = now (not started yet: `active_to = active_from`, never applies); 409
+  when already ended. Leads received from then on that no rule covers get the Branches page vendor /
+  the area rules. Rules are never deleted.
+
+**Branches page** (`GET` / `PATCH /branches`, admins):
+
+- `GET /branches` gives each branch's vendor **in force now**: `vendor` (the rule in force, else the
+  Branches page vendor), `vendor_source` (`"rule"`, `"branch"` or `null`), `vendor_rule_id`,
+  `vendor_since` (the rule's start; `null` = from the beginning), `next_vendor_change`
+  (`{rule_id, vendor, from}` of the next rule to start, or `null`), and `auto_vendor` (the area rules,
+  when no vendor is in force).
+- `PATCH /branches/{id}` with `vendor_id` changes the vendor **from now**: the rule in force ends now
+  and a new one starts now (until the next scheduled rule, if any). A branch without rules first gets a
+  rule from the beginning until now with its current vendor, so leads already received keep it.
+  `vendor_id: null` = automatic from now (the area rules; the current rule just ends). The same vendor
+  again: nothing changes. The Branches page vendor (`crm_branches.vendor_id`) is set too (the fallback).
+  Logged like the API (`kind: "branch_vendor"`, `after.from_branches_page: true`). An inactive vendor:
+  422.
+
 #### Change log
 
 ```json
 // GET /log?kind=partner_rule&vendor_id=5&page=1&page_size=25   (page_size 10, 25, 50 or 100)
-{"items": [{"id": 7, "kind": "partner_rule",    // partner_rule | service_condition
+{"items": [{"id": 7, "kind": "partner_rule",    // partner_rule | service_condition | branch_vendor
             "rule_id": 1, "vendor_id": 5, "vendor_name": "Kraftyz",
+            "branch_id": null, "branch_name": null,   // branch_vendor: the rule's branch
             "action": "updated",                  // created | updated | ended (rules); set | removed (conditions)
             "before": {"keyword": "...", "vendor_id": 5, "active_from": "...+05:30", "active_to": null},
             "after":  {"keyword": "...", "vendor_id": 5, "active_from": "...+05:30", "active_to": "...+05:30"},
@@ -2572,8 +2683,9 @@ respected); answers give `"2026-11-21T00:00:00+05:30"`. Stored as UTC.
  "total": 1, "page": 1, "page_size": 25}
 ```
 
-Conditions log `{"keywords": [...]}` (`null` = no condition). Rows seeded by the migration are logged
-with `actor_name: "migration"`.
+Conditions log `{"keywords": [...]}` (`null` = no condition). Branch vendor rules log
+`{"branch_id", "vendor_id", "active_from", "active_to"}`. Rows seeded by the migrations are logged with
+`actor_name: "migration"`.
 
 ---
 
@@ -2708,13 +2820,131 @@ Dhruva logins: 403. Every change applies at once and is logged in `GET /whatsapp
 | `POST /vendors/{vendor_id}/numbers` | Body `{name, phone, is_active?}`. Any Indian format or `+<country code>…`. 201; 422 bad number; 409 the vendor already has it (another vendor may have the same number). Logged (`added`) |
 | `PATCH /vendor-numbers/{id}` | Body: any of `{name, phone, is_active}`. `is_active: false` = paused. Logged: `paused` / `resumed` / `edited`, with before / after |
 | `DELETE /vendor-numbers/{id}` | 204. Messages already queued for it are still sent. Logged (`removed`) |
-| `POST /vendor-numbers/{id}/test` | Body `{template: "lead" \| "bulk"}`. Sends the vendor template with sample values **now** to this number (also while alerts are disabled or the number is paused) and returns the message. 400 if the API key or template id is missing. Logged (`test`) |
+| `POST /vendor-numbers/{id}/test` | Body `{template: "lead" \| "bulk" \| "upload_summary" \| "visit"}` (the last two: section 20's templates, with this vendor's name). Sends the template with sample values **now** to this number (also while alerts are disabled or the number is paused) and returns the message. 400 if the API key or template id is missing. Logged (`test`) |
 | `PUT /vendors/{vendor_id}/alerts` | Body `{enabled}`: the vendor's switch, for all its numbers. Off = nothing is queued for the vendor. Logged (`alerts_on` / `alerts_off`) when it changes |
 | `GET /vendor-lead-alerts` | Why a vendor was or wasn't alerted: `?vendor_id=&source=&lead_key=&state=&page=&page_size=`, newest first. Each item: `id, source, lead_key, vendor_id, state (alerted / baseline / old_lead / alerts_off / vendor_off / no_numbers / no_template), how (manual / sheet / branch / suggested / partner), trigger (baseline / scan / manual / added / import), message_id, message_count, actor_user_id, created_at, updated_at` |
 
+Vendor numbers also get the upload summary and store visit alerts of their Vendor → KOC leads
+(section 20); the switch turns those off too (the admins still get them).
+
 Settings: `KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID`, `KWIKENGAGE_VENDOR_BULK_TEMPLATE_ID`,
-`VENDOR_ALERT_SCAN_SECONDS` (plus the section 20 ones: `WHATSAPP_ALERTS_ENABLED`, the API key,
+`VENDOR_ALERT_SCAN_SECONDS` (it also runs the store visit check of section 20) (plus the section 20 ones: `WHATSAPP_ALERTS_ENABLED`, the API key,
 language, phone format).
 
 Schema: `migrations/2026-12-04_vendor_whatsapp.sql`. Run it **before** deploying: the new code reads two
 new columns of `crm_whatsapp_messages` (`recipient_type`, `lead_key`).
+
+---
+
+## 26. Vendor logins: other vendors' Other wedding services hidden
+
+On **spin** leads, a **vendor login** doesn't see the Other wedding services (`otherWeddingServices`)
+that belong to **another** vendor. Admins and view-only logins see everything, as before.
+
+**Whose services:** a vendor's services are
+
+- the keywords of its **service condition** ([section 22](#22-spin-assignment-rules); while that table
+  has no rows, `SPIN_VENDOR_SERVICES`), matched as whole words, any case: `photography` covers
+  `Photography & Videography`;
+- the keywords of its **partner rules**, whatever their dates (while that table has no rows, the
+  gifts setting), matched anywhere in the service, any case: `Wedding Gifts & Return Gifts` for Kraftyz.
+
+**What a vendor login sees of a lead's value:**
+
+- A service is hidden only when it belongs to another active vendor and not to this one.
+- **Not Interested** is never hidden.
+- Services no vendor names (Wedding Decor, Makeup Artists…) stay.
+- When hiding would leave **nothing**, the **original value** is shown.
+
+With today's rules (Phodeo / OHP: photography, videography; RJ: also not interested; Kraftyz: gifts):
+
+| Value | Phodeo / OHP | Kraftyz | RJ |
+|---|---|---|---|
+| `Photography & Videography, Wedding Decor, Wedding Gifts & Return Gifts` | `Photography & Videography, Wedding Decor` | `Wedding Decor, Wedding Gifts & Return Gifts` | `Photography & Videography, Wedding Decor` |
+| `Not Interested, Wedding Gifts & Return Gifts` | `Not Interested` | unchanged | `Not Interested` |
+| `Photography & Videography` | unchanged | unchanged (nothing would be left) | unchanged |
+
+A vendor with no services of its own (no condition, no partner rule) loses every service another
+vendor names, with the same "nothing left: the original value" rule.
+
+**Where:**
+
+| Place | For a vendor login |
+|---|---|
+| `GET /spin-leads` items (list and lead panel) | `additional_details.otherWeddingServices` as above (kept services joined with `", "`; nothing hidden: the value as it is) |
+| `GET /crm-leads/spin/export` | the same in the Other wedding services column |
+| `GET /spin-leads/filter-options` | `other_services`: each service of what its own leads show, with its count |
+| `other_services` filter (list, stats, export) | matches what the vendor sees: Phodeo filtering `gifts` finds nothing |
+| `search` (list, stats, export) | the Other wedding services text is searched as the vendor sees it; every other field as before |
+
+The lead itself is unchanged: the assignment rules still read the full value.
+
+---
+
+## 27. Update "Did not pick call"
+
+A new Update value, `did_not_pick_call` (label **Did not pick call**), in every flow: KOC → Vendors
+(spin, WhatsApp, wedding, planner), Vendor → KOC, Dhruva and KOC → Dhruva. No migration: every
+`update_status` column is a plain `varchar(30)` with no enum or check constraint.
+
+| Where | What changed |
+|---|---|
+| Saving (`PUT /leads/{source}/{key}/crm`, `PATCH /vendor-to-koc/leads/{id}`, `PATCH /dhruva/leads/{id}`, `PUT /koc-to-dhruva/leads/{key}/crm`) | `did_not_pick_call` is accepted |
+| Filters (`update_status`, every list, stats and export) | `did_not_pick_call` can be picked; filter-options `updates` list it |
+| KPIs and dashboards | a `did_not_pick_call` count everywhere the other Update counts are; now **9 counts** (pending + 8 values) that still add up to `total` |
+| Exports | the label `Did not pick call`; it uploads back |
+| Uploads (KOC → Vendors sources, Dhruva) | the code, the label, and `Didnt pickup call`, `Didn't pickup call`, `Did not pick`, `Not reachable`, `Non reachable`, `Switched off` (any case; spaces and punctuation ignored) |
+| Several vendors per lead | the overall Update ranks it just after `will_call_back`: converted, purchased with us, interested, will call back, **did not pick call**, not converted, purchased elsewhere, not interested |
+| Follow-up reminders | an **open** status: its follow-ups stay in `/reminders/follow-ups` and are "due" (only converted / not converted / purchased / not interested close a lead) |
+| The vendor-sheet migration (`scripts/migrate_lead_vendors.py`) | from now on maps `Didnt pickup call`, `Non reachable`, `Not reachable`, `Switched off` to `did_not_pick_call` |
+
+Existing data is not changed: leads already saved as `will_call_back` (including those the vendor-sheet
+migration mapped from "Didnt pickup call" / "Non reachable" before this change) keep that value.
+The Vendor → KOC dashboard's `funnel.engaged` still counts interested, will call back and converted only.
+
+---
+
+## 28. Filtered lists: caching and the background warm-up
+
+Vendor logins (OHP, Phodeo) found the filtered Spin list slow: only the unfiltered first page was
+cached. The list, its stats and the filter options now reuse these, with the **same answers** as
+before (the total still comes with the first page):
+
+| What | Kept until |
+|---|---|
+| Every matching workflow lead of a filtered list (its sort values; for a search, its rank) | the workflow `spin_lead` table changes. The key holds every filter, including the lead ids the CRM filters and the login's visibility turned into, so a CRM change asks for another entry. `GET /spin-leads/stats` reads the same entry: the stats and the first page cost one workflow query between them |
+| The page's rows | read every time, without a second `count(*)` (the total is already known) |
+| A vendor login's own copies (Update, amounts) and hot flags | `crm_lead_meta` / `crm_hot_leads` change (read from the cached whole table instead of a query per request) |
+| The spin rows behind vendor assignment, the vendor services view and the filter options | `crm_spin_leads`, `crm_branches` or the workflow table change (was: re-read on every request) |
+| A login's vendor (`crm_vendor_users`) | 30 s, or at once when this server process changes a link (users, vendor logins). Another process sees a link change within 30 s |
+
+"Changes" are read from the data versions ([section 22](#22-spin-assignment-rules); re-read at
+most every `DATA_VERSION_REUSE_SECONDS`), so an edit by anyone (another process, a script, manual
+SQL) shows within that time. Exports and scripts still read everything fresh. Caches are in memory,
+per server process.
+
+**Background warm-up** (`CACHE_WARM_SECONDS`, default 30; 0 = off; values under 30 count as 30): every
+interval, one server process reads the data versions of the lead tables and the workflow table and,
+**only when they changed** since its last warm-up, rebuilds the vendor assignment map of every
+source and the Spin list's default first page, so the first visitor after a change doesn't wait for
+them. One process at a time does it: the one holding the MySQL lock `crm_cache_warm` (`GET_LOCK` on a
+connection it keeps; MySQL frees the lock if that process dies, and another process takes over at its
+next check). With several worker processes only the lock holder's own caches are warmed; the others
+still build theirs on their first request after a change (correct either way, only slower once).
+
+**Measured** read-only on production data from a PC outside AWS (round trip to MySQL ~22 ms, to the
+workflow database ~50 ms), OHP and Phodeo logins, filters Update, Other services, date range and
+branch, page sizes 10 / 25 / 50, page 2, stats and filter options (76 calls):
+
+| | Before | After |
+|---|---|---|
+| Calls over 800 ms | 22 of 76 | 3 of 76 (the two cold first loads after the caches were cleared, and the next call) |
+| Filtered list (each filter and page size) | 527–1,143 ms | 235–720 ms (one 878 ms, the call right after the cold load) |
+| Stats | 424–571 ms | 45–350 ms (mostly ~55 ms: the list's cached matches) |
+| Filter options, first call / again | 821–928 ms / 484–722 ms | 526 ms / 41–47 ms |
+| Cold first list (caches empty) | OHP 3,787 ms, Phodeo 1,650 ms | OHP 3,636 ms, Phodeo 1,528 ms: what the warm-up now does in the background |
+
+Most of what's left per list call is round trips (2–3 per database) and ~250–300 ms of Python
+(assignment, the page's lead details, also-in). On a server in the same AWS region as the databases
+each round trip is ~1 ms instead of 22–50 ms.
+

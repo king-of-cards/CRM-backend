@@ -2,14 +2,16 @@
 the change log, the message log, retry and test sends.
 
 Admins manage everything; view-only logins read (and get the central 403 on writes); vendor and
-Dhruva logins get 403. How alerts are queued and sent: app/services/whatsapp_alerts.py (admins, when
-vendors add leads) and app/services/vendor_alerts.py (vendors, when leads are assigned to them).
+Dhruva logins get 403. How alerts are queued and sent: app/services/whatsapp_alerts.py (the outbox),
+app/services/shared_lead_alerts.py (upload summaries and store visits, to admins and the vendor) and
+app/services/vendor_alerts.py (vendors, when KOC -> Vendors leads are assigned to them).
 Every change to a number or a switch, and every test send, is logged (GET /log) with before / after.
 
 Paths (prefix /api/v1/whatsapp-alerts): status, recipients (GET, POST), recipients/{id} (PATCH,
 DELETE), messages (GET), messages/{id}/retry (POST), test (POST), vendors (GET),
 vendors/{vendor_id}/numbers (GET, POST), vendors/{vendor_id}/alerts (PUT), vendor-numbers/{id}
-(PATCH, DELETE), vendor-numbers/{id}/test (POST), log (GET), vendor-lead-alerts (GET).
+(PATCH, DELETE), vendor-numbers/{id}/test (POST), log (GET), vendor-lead-alerts (GET),
+store-visit-alerts (GET).
 """
 from typing import Literal
 
@@ -22,11 +24,12 @@ from app.api.deps import AdminUser, DbSession, PageSize, ReadAdmin
 from app.core.config import settings
 from app.models.vendor import Vendor
 from app.models.whatsapp_alert import (
-    MessageStatus, RecipientCreate, RecipientUpdate, SendTestBody, VendorAlertSetting, VendorAlertsSwitch,
+    MessageStatus, RecipientCreate, RecipientUpdate, SendTestBody, StoreVisitAlert, VendorAlertSetting,
+    VendorAlertsSwitch,
     VendorLeadAlert, VendorNumberCreate, VendorNumberUpdate, VendorTestBody, VendorWhatsAppNumber,
     WhatsAppChangeLog, WhatsAppMessage, WhatsAppRecipient,
 )
-from app.services import phones, vendor_alerts, whatsapp_alerts
+from app.services import phones, shared_lead_alerts, vendor_alerts, whatsapp_alerts
 
 router = APIRouter(prefix="/whatsapp-alerts", tags=["whatsapp alerts"])
 
@@ -116,8 +119,8 @@ def get_status(db: DbSession, _: ReadAdmin):
     return {
         "enabled": settings.WHATSAPP_ALERTS_ENABLED,
         "api_key_set": bool(settings.KWIKENGAGE_API_KEY),
-        "lead_template_id": settings.KWIKENGAGE_LEAD_TEMPLATE_ID or None,
-        "bulk_template_id": settings.KWIKENGAGE_BULK_TEMPLATE_ID or None,
+        "upload_summary_template_id": settings.KWIKENGAGE_UPLOAD_SUMMARY_TEMPLATE_ID or None,
+        "visit_template_id": settings.KWIKENGAGE_VISIT_TEMPLATE_ID or None,
         "language": settings.KWIKENGAGE_TEMPLATE_LANGUAGE,
         "phone_format": settings.KWIKENGAGE_PHONE_FORMAT,
         "worker_seconds": settings.WHATSAPP_WORKER_SECONDS,
@@ -134,6 +137,9 @@ def get_status(db: DbSession, _: ReadAdmin):
         "vendors_alerts_off": db.exec(select(func.count()).select_from(VendorAlertSetting)
                                       .where(VendorAlertSetting.alerts_enabled == False)).one(),  # noqa: E712
         "vendor_alerts_started": vendor_alerts.baselines(db),
+        # Store visits of shared leads (app/services/shared_lead_alerts.py)
+        "store_visit_alerts_started": whatsapp_alerts.iso(shared_lead_alerts.go_live(db)),
+        "store_visit_days": shared_lead_alerts.VISIT_DAYS,
     }
 
 
@@ -181,7 +187,8 @@ def list_messages(
     status_: Literal["pending", "sending", "sent", "failed"] | None = Query(None, alias="status"),
     recipient_type: Literal["admin", "vendor"] | None = Query(None, description="admin: the admin list; vendor: vendors' numbers"),
     vendor_id: int | None = Query(None, description="Messages about / to this vendor"),
-    kind: Literal["vendor_lead", "vendor_bulk", "vendor_assigned", "vendor_assigned_bulk", "test"] | None = None,
+    kind: Literal["upload_summary", "store_visit", "vendor_assigned", "vendor_assigned_bulk", "test",
+                  "vendor_lead", "vendor_bulk"] | None = None,
     page: int = Query(1, ge=1),
     page_size: PageSize = 10,
 ):
@@ -217,7 +224,8 @@ def retry_message(message_id: int, db: DbSession, _: AdminUser):
 def send_test(body: SendTestBody, db: DbSession, user: AdminUser):
     """Sends a sample message to one recipient right now and returns the result, including
     KwikEngage's answer. Works while WHATSAPP_ALERTS_ENABLED is still false, to check the API key,
-    template ids and phone format first. 400 if the API key or template id is not set."""
+    template ids and phone format first. template: upload_summary (default) or visit.
+    400 if the API key or template id is not set."""
     recipient = _recipient_or_404(db, body.recipient_id)
     if not settings.KWIKENGAGE_API_KEY:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "KWIKENGAGE_API_KEY is not set")
@@ -296,7 +304,7 @@ def delete_vendor_number(number_id: int, db: DbSession, user: AdminUser):
 
 @router.post("/vendor-numbers/{number_id}/test")
 def test_vendor_number(number_id: int, body: VendorTestBody, db: DbSession, user: AdminUser):
-    """Sends a sample vendor alert (template lead or bulk) to this number now and returns the result.
+    """Sends a sample alert (template lead, bulk, upload_summary or visit) to this number now and returns the result.
     Works while alerts are disabled or the number is paused. 400 if the API key or template id is not set."""
     number = _vendor_number_or_404(db, number_id)
     vendor = _vendor_or_404(db, number.vendor_id)
@@ -378,4 +386,29 @@ def vendor_lead_alerts(
     total = db.exec(select(func.count()).select_from(query.subquery())).one()
     rows = db.exec(query.order_by(VendorLeadAlert.id.desc()).offset((page - 1) * page_size).limit(page_size)).all()
     return {"items": [vendor_alerts.ledger_out(r) for r in rows], "total": total, "page": page,
+            "page_size": page_size, "pages": (total + page_size - 1) // page_size}
+
+
+@router.get("/store-visit-alerts")
+def list_store_visit_alerts(
+    db: DbSession,
+    _: ReadAdmin,
+    flow: Literal["vendor_to_koc", "dhruva"] | None = None,
+    vendor_id: int | None = None,
+    state: Literal["alerted", "alerts_off", "no_template", "vendor_off", "no_numbers"] | None = None,
+    page: int = Query(1, ge=1),
+    page_size: PageSize = 10,
+):
+    """The store visit ledger: one row per (spin visit, vendor or Dhruva, phone) ever handled, alerted or
+    why not. Newest first."""
+    query = select(StoreVisitAlert)
+    if flow:
+        query = query.where(StoreVisitAlert.flow == flow)
+    if vendor_id is not None:
+        query = query.where(StoreVisitAlert.vendor_id == vendor_id)
+    if state:
+        query = query.where(StoreVisitAlert.state == state)
+    total = db.exec(select(func.count()).select_from(query.subquery())).one()
+    rows = db.exec(query.order_by(StoreVisitAlert.id.desc()).offset((page - 1) * page_size).limit(page_size)).all()
+    return {"items": [shared_lead_alerts.visit_out(r) for r in rows], "total": total, "page": page,
             "page_size": page_size, "pages": (total + page_size - 1) // page_size}

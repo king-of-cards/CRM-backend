@@ -1,5 +1,5 @@
 """KPIs that tally: every stats / KPI response returns a count for every Update value (pending,
-interested, will_call_back, not_interested, purchased_elsewhere, purchased_with_us, converted,
+interested, will_call_back, did_not_pick_call, not_interested, purchased_elsewhere, purchased_with_us, converted,
 not_converted) and those counts add up to the total, in every block that has them.
 
 Every source gets one lead per Update value (and Pending), shared with two vendors whose copies
@@ -23,7 +23,7 @@ from app.models.whatsapp_lead import WhatsAppLead
 from app.services import kpis
 
 API = base.API
-UPDATES = ["interested", "will_call_back", "not_interested", "purchased_elsewhere", "purchased_with_us",
+UPDATES = ["interested", "will_call_back", "did_not_pick_call", "not_interested", "purchased_elsewhere", "purchased_with_us",
            "converted", "not_converted", None]                # None = Pending
 NOW = datetime.now(timezone.utc) - timedelta(hours=1)         # inside every default period
 
@@ -40,8 +40,8 @@ class StatusCountsTests(unittest.TestCase):
             def __init__(self, s):
                 self.update_status, self.quoted_amount, self.conversion_amount = s, None, None
         numbers = kpis.compute([R(s) for s in UPDATES + ["Legacy"]] + [None])
-        self.assertEqual(numbers["total"], 10)
-        self.assertEqual(sum(numbers[k] for k in kpis.STATUSES), 10)
+        self.assertEqual(numbers["total"], 11)
+        self.assertEqual(sum(numbers[k] for k in kpis.STATUSES), 11)
         self.assertEqual(numbers["pending"], 3)
 
 
@@ -163,7 +163,7 @@ class KpiTallyTests(base.ApiTestBase, unittest.TestCase):
         self.assertEqual(self.check("vendors", vendors), len(vendors["vendors"]))
         with self.logged_in("rj"):
             own = self.get("/spin-leads/stats")
-        self.assertEqual([own["kpis"][k] for k in kpis.STATUSES if k != "pending"], [1] * 7)   # RJ's copy
+        self.assertEqual([own["kpis"][k] for k in kpis.STATUSES if k != "pending"], [1] * 8)   # RJ's copy
         self.assertEqual(sum(own["kpis"][k] for k in kpis.STATUSES), own["kpis"]["total"])
 
 

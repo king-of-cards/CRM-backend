@@ -1,25 +1,16 @@
-"""WhatsApp alerts when vendors add leads (Vendor -> KOC), and the outbox every WhatsApp alert goes
-through (also the alerts to vendors: app/services/vendor_alerts.py).
+"""The outbox every WhatsApp alert goes through, and its sender.
 
-How it works:
-  1. A vendor adds leads (app/api/v1/endpoints/vendor_to_koc.py). After the leads are saved, the
-     endpoint calls queue_vendor_leads(): it only ADDS ROWS to crm_whatsapp_messages (one per active
-     recipient) and returns at once. KwikEngage is never called inside the vendor's request, so a slow
-     or broken KwikEngage can't slow down or fail adding leads.
-       - one lead (manual add, or an upload that saved one)  -> the per-lead template
-             New lead received from {{1}}.            {{1}} vendor
-             Date: {{2}}                              {{2}} date added (IST, e.g. 26 Nov 2026)
-             Lead Name: {{3}}                         {{3}} lead name
-             Phone: {{4}}                             {{4}} lead phone
-       - several leads in one upload                         -> the bulk template, one message
-             New bulk leads added to the CRM.
-             Date: {{1}}                              {{1}} date added (IST)
-             Vendor: {{2}}                            {{2}} vendor
-             Leads Uploaded: {{3}}                    {{3}} number of leads saved
-  2. The worker (app/services/whatsapp_worker.py) calls process_due() every few seconds. It claims
+Who queues what:
+  app/services/shared_lead_alerts.py   upload summaries (Vendor -> KOC, Dhruva -> KOC) and store visits,
+                                       to the admin numbers (crm_whatsapp_recipients) and the vendor's
+  app/services/vendor_alerts.py        KOC -> Vendors leads assigned to a vendor, to the vendor's numbers
+Requests only ADD ROWS to crm_whatsapp_messages and return at once: KwikEngage is never called inside a
+request, so a slow or broken KwikEngage can't slow down or fail adding leads.
+
+  1. The worker (app/services/whatsapp_worker.py) calls process_due() every few seconds. It claims
      each pending row (so two server processes never send the same message), sends it through
      app/services/kwikengage.py and records the result.
-  3. Network trouble, timeouts, 429 and 5xx are retried after RETRY_DELAYS; after the last one, or
+  2. Network trouble, timeouts, 429 and 5xx are retried after RETRY_DELAYS; after the last one, or
      on any other error (bad template id, bad number, bad API key), the row is "failed". Admins see
      failures in GET /whatsapp-alerts/messages and can retry them.
 
@@ -32,14 +23,12 @@ from sqlalchemy import delete, update
 from sqlmodel import Session, col, select
 
 from app.core.config import settings
-from app.models.vendor import Vendor
 from app.models.whatsapp_alert import MessageKind, MessageStatus, WhatsAppMessage, WhatsAppRecipient
 from app.services import kwikengage
 from app.services.periods import IST
 
 logger = logging.getLogger(__name__)
 
-SOURCE_VENDOR_TO_KOC = "vendor_to_koc"
 # Waits before the 2nd, 3rd, 4th and 5th attempt; after the 5th the message is "failed"
 RETRY_DELAYS = (timedelta(seconds=30), timedelta(minutes=2), timedelta(minutes=10), timedelta(minutes=30))
 MAX_ATTEMPTS = len(RETRY_DELAYS) + 1
@@ -77,47 +66,7 @@ def today_label(now: datetime | None = None) -> str:
     return f"{day.day} {day:%b %Y}"
 
 
-# The order of each list is the order of {{1}}, {{2}}, ... in the approved template
-def lead_parameters(vendor_name: str, lead, now: datetime | None = None) -> list[str]:
-    return [kwikengage.clean_parameter(v) for v in (vendor_name, today_label(now), lead.name, lead.phone)]
-
-
-def bulk_parameters(vendor_name: str, count: int, now: datetime | None = None) -> list[str]:
-    return [kwikengage.clean_parameter(v) for v in (today_label(now), vendor_name, count)]
-
-
-# ── 1. Queue ───────────────────────────────────────────────────────────
-def queue_vendor_leads(db: Session, *, vendor: Vendor, leads: list, actor_user_id: int, actor_name: str) -> int:
-    """Queue the alert for leads a vendor just added (saved VendorToKocLead rows). Returns the number
-    of messages queued (0 when alerts are off, nobody is on the list, or the template isn't set)."""
-    if not settings.WHATSAPP_ALERTS_ENABLED or not leads:
-        return 0
-    recipients = active_recipients(db)
-    if not recipients:
-        return 0
-
-    common = {"source": SOURCE_VENDOR_TO_KOC, "vendor_id": vendor.id, "actor_user_id": actor_user_id}
-    if len(leads) == 1:
-        lead = leads[0]
-        template_id = settings.KWIKENGAGE_LEAD_TEMPLATE_ID
-        values = {"kind": MessageKind.VENDOR_LEAD, "lead_id": lead.id, "lead_count": 1,
-                  "parameters": lead_parameters(vendor.name, lead)}
-    else:
-        template_id = settings.KWIKENGAGE_BULK_TEMPLATE_ID
-        values = {"kind": MessageKind.VENDOR_BULK, "lead_id": None, "lead_count": len(leads),
-                  "parameters": bulk_parameters(vendor.name, len(leads))}
-    if not template_id:
-        logger.warning("WhatsApp alert not queued: the %s template id is not set",
-                       "per-lead" if len(leads) == 1 else "bulk")
-        return 0
-
-    now = utcnow()
-    db.add_all(_new_message(r, now, template_id=template_id, **common, **values) for r in recipients)
-    db.commit()
-    return len(recipients)
-
-
-# ── 2. Send ────────────────────────────────────────────────────────────
+# ── Send ────────────────────────────────────────────────────────────
 def _claim(db: Session, message_id: int, now: datetime) -> bool:
     """Atomically move one row from pending to sending. Only one process can win this UPDATE, so a
     message is never sent twice even with several server processes running the worker."""
@@ -218,19 +167,15 @@ def retry(db: Session, message: WhatsAppMessage) -> WhatsAppMessage:
     return message
 
 
-def sample_parameters(template: str) -> list[str]:
-    if template == "lead":
-        return ["Test vendor", today_label(), "Test lead", "9999999999"]
-    return [today_label(), "Test vendor", "5"]
-
-
 def send_test(db: Session, recipient: WhatsAppRecipient, template: str, actor_user_id: int, client=None) -> WhatsAppMessage:
     """Send a sample message now (not through the worker), so the setup can be checked on the spot.
-    Works even with WHATSAPP_ALERTS_ENABLED=false. Raises ValueError if the template id is missing."""
-    template_id = settings.KWIKENGAGE_LEAD_TEMPLATE_ID if template == "lead" else settings.KWIKENGAGE_BULK_TEMPLATE_ID
-    if not template_id:
-        raise ValueError(f"KWIKENGAGE_{'LEAD' if template == 'lead' else 'BULK'}_TEMPLATE_ID is not set")
-    return send_now(db, recipient, template_id, sample_parameters(template), actor_user_id, client=client)
+    Works even with WHATSAPP_ALERTS_ENABLED=false. template: upload_summary or visit. Raises ValueError
+    if the template id is missing."""
+    from app.services import shared_lead_alerts
+
+    template_id = shared_lead_alerts.template_id_for(template)
+    return send_now(db, recipient, template_id, shared_lead_alerts.sample_parameters(template), actor_user_id,
+                    client=client)
 
 
 def send_now(db: Session, recipient, template_id: str, params: list[str], actor_user_id: int, client=None,

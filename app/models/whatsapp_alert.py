@@ -2,13 +2,16 @@
 
 Not to be confused with app/models/whatsapp_lead.py (leads that come in from the WhatsApp sheet).
 
-  crm_whatsapp_recipients        the predefined list of numbers that get an alert when a vendor adds leads
+  crm_whatsapp_recipients        the admin numbers: upload summaries and store visits (app/services/shared_lead_alerts.py)
   crm_vendor_whatsapp_numbers    each vendor's numbers: alerted when a KOC -> Vendors lead is assigned to it
   crm_vendor_alert_settings      a vendor's alerts switch (no row = on)
   crm_whatsapp_change_log        every change to both lists and the switches, with before / after values
   crm_vendor_lead_alerts         one row per (lead, vendor) ever handled: alerted or why not. The unique
                                  key is what makes "never twice" hold (app/services/vendor_alerts.py)
-  crm_vendor_alert_baselines     per source: when vendor alerts started (leads seen before never alert)
+  crm_vendor_alert_baselines     per source: when vendor alerts started (leads seen before never alert);
+                                 the row "store_visit": when store visit alerts started
+  crm_store_visit_alerts         one row per (spin visit, vendor or Dhruva, phone) ever handled: alerted
+                                 or why not. The unique key is what makes "a visit alerts once" hold
   crm_whatsapp_messages          the outbox: one row per message per recipient. Requests only add rows;
                                  the background worker (app/services/whatsapp_worker.py) sends them and
                                  records the result, retrying when KwikEngage is down.
@@ -33,8 +36,10 @@ class MessageStatus:
 
 
 class MessageKind:
-    VENDOR_LEAD = "vendor_lead"     # one lead added: the per-lead template
-    VENDOR_BULK = "vendor_bulk"     # several leads uploaded at once: the summary template
+    VENDOR_LEAD = "vendor_lead"     # (before Dec 2026) one Vendor -> KOC lead added: the old admin per-lead template
+    VENDOR_BULK = "vendor_bulk"     # (before Dec 2026) a Vendor -> KOC upload: the old admin bulk template
+    UPLOAD_SUMMARY = "upload_summary"   # a Vendor -> KOC / Dhruva -> KOC upload or single add: the summary
+    STORE_VISIT = "store_visit"         # a shared lead's phone spun at a store
     TEST = "test"                   # POST /whatsapp-alerts/test, /vendor-numbers/{id}/test
     VENDOR_ASSIGNED = "vendor_assigned"              # to a vendor: one lead assigned to it
     VENDOR_ASSIGNED_BULK = "vendor_assigned_bulk"    # to a vendor: several at once (the summary)
@@ -185,6 +190,39 @@ class VendorAlertBaseline(SQLModel, table=True):
     pairs: int = 0                                          # (lead, vendor) pairs recorded as "baseline"
 
 
+class VisitState:
+    """crm_store_visit_alerts.state. Only "alerted" sent anything; every state is final (no backlog)."""
+    ALERTED = "alerted"         # messages queued (admins, and the vendor's numbers when it is switched on)
+    ALERTS_OFF = "alerts_off"   # WHATSAPP_ALERTS_ENABLED=false
+    NO_TEMPLATE = "no_template" # KWIKENGAGE_VISIT_TEMPLATE_ID is not set
+    VENDOR_OFF = "vendor_off"   # nobody to send to: the vendor is switched off and no admin number is active
+    NO_NUMBERS = "no_numbers"   # nobody to send to: no active admin number, and the vendor has none
+
+
+class StoreVisitAlert(SQLModel, table=True):
+    """A spin workflow row (a store visit) whose phone matches leads a vendor or Dhruva shared with KOC.
+    One row per (visit, owner, phone): a vendor never gets the same visit twice."""
+    __tablename__ = "crm_store_visit_alerts"
+    __table_args__ = (
+        UniqueConstraint("visit_id", "owner_key", "phone", name="uq_crm_store_visit_alerts_visit_owner_phone"),
+        Index("ix_crm_store_visit_alerts_created_at", "created_at"),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    visit_id: str = Field(max_length=40)                    # the workflow spin_lead id
+    owner_key: str = Field(max_length=20)                   # "vendor:<id>" or "dhruva"
+    phone: str = Field(max_length=10)                       # last 10 digits
+    flow: str = Field(max_length=20)                        # vendor_to_koc | dhruva
+    vendor_id: int | None = Field(default=None, index=True)   # Vendor -> KOC only (no FK: kept as history)
+    lead_ids: list[int] = Field(default_factory=list, sa_column=Column(JSON))   # the matching shared leads
+    branch: str = Field(max_length=150)                     # the branch name as sent ("our store" if unknown)
+    visited_at: datetime                                    # the workflow row's created_at (UTC)
+    state: str = Field(max_length=20)                       # VisitState
+    message_id: int | None = None                           # the first message queued (no FK)
+    message_count: int = 0
+    created_at: datetime
+
+
 class WhatsAppWebhookEvent(SQLModel, table=True):
     """Every call KwikEngage makes to the delivery webhook, as received (kept 30 days)."""
     __tablename__ = "crm_whatsapp_webhook_events"
@@ -232,8 +270,8 @@ class RecipientUpdate(SQLModel):
 class SendTestBody(SQLModel):
     model_config = ConfigDict(extra="forbid")
     recipient_id: int
-    template: Literal["lead", "bulk"] = Field(
-        default="lead", description="lead: the per-lead template; bulk: the bulk-upload template")
+    template: Literal["upload_summary", "visit"] = Field(
+        default="upload_summary", description="upload_summary: the upload summary template; visit: the store visit template")
 
 
 class VendorNumberCreate(RecipientCreate):
@@ -251,5 +289,6 @@ class VendorAlertsSwitch(SQLModel):
 
 class VendorTestBody(SQLModel):
     model_config = ConfigDict(extra="forbid")
-    template: Literal["lead", "bulk"] = Field(
-        default="lead", description="lead: the vendor per-lead template; bulk: the vendor summary template")
+    template: Literal["lead", "bulk", "upload_summary", "visit"] = Field(
+        default="lead", description="lead: the vendor per-lead template; bulk: the vendor summary template; "
+                                    "upload_summary / visit: the upload summary / store visit template")
