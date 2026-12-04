@@ -43,7 +43,7 @@ from app.services.crm_leads.fields import (
 from app.services.branches import branches_by_id
 from app.services.lead_crm import active_vendors
 from app.services import hot_leads
-from app.services import lead_activity
+from app.services import lead_activity, vendor_alerts
 from app.services.stores import branch_names
 
 router = APIRouter(prefix="/crm-leads", tags=["crm leads (add, import, export)"])
@@ -208,6 +208,10 @@ def import_rows_into(db, source: str, rows: list, user) -> dict:
     lead_activity.log_actions(db, entries, actor_user_id=user.id, actor_name=user.name, actor_role=user.role)
     if imported:
         service.clear_caches()
+        # WhatsApp alerts to the vendors the new leads went to: one summary per vendor (one lead: the
+        # per-lead message); leads that arrived more than 7 days ago don't alert (app/services/vendor_alerts.py)
+        vendor_alerts.on_new_leads(db, source, [r["lead_key"] for r in results if r.get("status") == "imported"],
+                                   trigger="import", actor_user_id=user.id)
     counts["imported"] = imported
     counts["skipped"] = counts["total"] - imported
     return {"source": source, "rows": results, "counts": counts}
@@ -350,6 +354,9 @@ def add_lead(source: Source, body: AddBody, user: AdminUser, db: DbSession):
     lead_activity.log_action(db, source=source, lead_key=service.lead_key_of(source, lead), action="created",
         field="lead", old=None, new="created", actor_user_id=user.id, actor_name=user.name, actor_role=user.role)
     service.clear_caches()
+    # WhatsApp alert to the lead's vendors (an admin's single add: always)
+    vendor_alerts.on_new_leads(db, source, [service.lead_key_of(source, lead)], trigger="added",
+                               actor_user_id=user.id, manual=True)
     warnings = [{"type": "other_source", "sources": others}] if others else []
     if duplicate:
         warnings.append({"type": "duplicate_allowed", "duplicate": duplicate})

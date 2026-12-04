@@ -52,6 +52,7 @@ from app.services import also_in  # noqa: E402
 from app.services import lead_filters  # noqa: E402
 from app.services import branches as branch_service  # noqa: E402
 from app.services import phones  # noqa: E402
+from app.services import vendor_alerts  # noqa: E402
 from app.services.crm_leads import service, tabular  # noqa: E402
 from app.services.lead_crm import seed_vendors  # noqa: E402
 from app.services.stores import STORES  # noqa: E402
@@ -229,6 +230,12 @@ def fake_workflow_spin_rows(db):
     return out
 
 
+def fake_workflow_details(keys) -> dict:
+    """What vendor_alerts._workflow_details reads from PostgreSQL: {id: (name, phone)}."""
+    keys = {str(k) for k in keys}
+    return {str(r["id"]): (r.get("name"), r.get("phone")) for r in WORKFLOW_ROWS if str(r["id"]) in keys}
+
+
 def xlsx_file(rows: list[list]) -> bytes:
     wb = Workbook()
     ws = wb.active
@@ -283,6 +290,7 @@ class ApiTestBase:
             mock.patch.object(service, "workflow_phones", fake_workflow_phones),
             mock.patch.object(vendors_ep, "_workflow_spin_rows", fake_workflow_spin_rows),
             mock.patch.object(also_in, "_workflow_index", fake_workflow_index),
+            mock.patch.object(vendor_alerts, "_workflow_details", fake_workflow_details),
         ]
         for p in self.patches:
             p.start()

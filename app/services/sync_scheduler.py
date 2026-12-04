@@ -40,6 +40,11 @@ def _sync_all() -> None:
 
     if changed:
         warm_overview()
+        # New sheet leads assigned to vendors: their WhatsApp alerts now, not at the next scan
+        from app.services import vendor_alerts
+
+        if settings.VENDOR_ALERT_SCAN_SECONDS > 0:
+            vendor_alerts.run_scan()
 
 
 async def sync_loop() -> None:

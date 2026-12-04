@@ -20,5 +20,8 @@ from app.models.dhruva import DhruvaEventDate, DhruvaLead, DhruvaPhone  # noqa: 
 from app.models.kwik_contact import KwikContact  # noqa: F401
 from app.models.assignment_rule import AssignmentRuleLog, CrmPartnerRule, VendorServiceCondition  # noqa: F401
 from app.models.upload_already_known import UploadAlreadyKnown  # noqa: F401
-from app.models.whatsapp_alert import WhatsAppMessage, WhatsAppRecipient, WhatsAppWebhookEvent  # noqa: F401
+from app.models.whatsapp_alert import (  # noqa: F401
+    VendorAlertBaseline, VendorAlertSetting, VendorLeadAlert, VendorWhatsAppNumber, WhatsAppChangeLog,
+    WhatsAppMessage, WhatsAppRecipient, WhatsAppWebhookEvent,
+)
 

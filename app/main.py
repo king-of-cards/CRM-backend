@@ -18,6 +18,7 @@ from app.db.session import engine, read_engine
 from app.services.crm_leads.service import backfill_phone_e164
 from app.services.lead_crm import seed_vendors
 from app.services.sync_scheduler import kwik_loop, sync_loop
+from app.services.vendor_alerts import scan_loop as vendor_alert_loop
 from app.services.whatsapp_worker import worker_loop
 
 logger = logging.getLogger(__name__)
@@ -52,8 +53,10 @@ async def lifespan(app: FastAPI):
     kwik_task = asyncio.create_task(kwik_loop())
     # Queued WhatsApp alerts → KwikEngage every WHATSAPP_WORKER_SECONDS (0 = off)
     whatsapp_task = asyncio.create_task(worker_loop())
+    # Leads newly assigned to vendors → WhatsApp alerts, every VENDOR_ALERT_SCAN_SECONDS (0 = off)
+    vendor_alert_task = asyncio.create_task(vendor_alert_loop())
     yield
-    for task in (sync_task, kwik_task, whatsapp_task):
+    for task in (sync_task, kwik_task, whatsapp_task, vendor_alert_task):
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task

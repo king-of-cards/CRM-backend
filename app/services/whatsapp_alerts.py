@@ -1,4 +1,5 @@
-"""WhatsApp alerts when vendors add leads (Vendor -> KOC).
+"""WhatsApp alerts when vendors add leads (Vendor -> KOC), and the outbox every WhatsApp alert goes
+through (also the alerts to vendors: app/services/vendor_alerts.py).
 
 How it works:
   1. A vendor adds leads (app/api/v1/endpoints/vendor_to_koc.py). After the leads are saved, the
@@ -58,11 +59,16 @@ def active_recipients(db: Session) -> list[WhatsAppRecipient]:
                         .order_by(WhatsAppRecipient.id)).all())
 
 
-def _new_message(recipient: WhatsAppRecipient, now: datetime, **values) -> WhatsAppMessage:
+def new_message(recipient, now: datetime, **values) -> WhatsAppMessage:
+    """A pending outbox row for one number: an admin recipient or a vendor number (both have id, name
+    and phone_e164; recipient_type in values says which, default admin)."""
     return WhatsAppMessage(recipient_id=recipient.id, recipient_name=recipient.name,
                            to_phone=recipient.phone_e164, language=settings.KWIKENGAGE_TEMPLATE_LANGUAGE,
                            status=MessageStatus.PENDING, attempts=0, next_attempt_at=now,
                            created_at=now, updated_at=now, **values)
+
+
+_new_message = new_message
 
 
 def today_label(now: datetime | None = None) -> str:
@@ -224,10 +230,15 @@ def send_test(db: Session, recipient: WhatsAppRecipient, template: str, actor_us
     template_id = settings.KWIKENGAGE_LEAD_TEMPLATE_ID if template == "lead" else settings.KWIKENGAGE_BULK_TEMPLATE_ID
     if not template_id:
         raise ValueError(f"KWIKENGAGE_{'LEAD' if template == 'lead' else 'BULK'}_TEMPLATE_ID is not set")
+    return send_now(db, recipient, template_id, sample_parameters(template), actor_user_id, client=client)
+
+
+def send_now(db: Session, recipient, template_id: str, params: list[str], actor_user_id: int, client=None,
+             **values) -> WhatsAppMessage:
+    """A test message (kind test), sent right here and logged in the outbox; not retried."""
     now = utcnow()
-    params = sample_parameters(template)
-    message = _new_message(recipient, now, kind=MessageKind.TEST, template_id=template_id,
-                           parameters=list(params), actor_user_id=actor_user_id)
+    message = new_message(recipient, now, kind=MessageKind.TEST, template_id=template_id,
+                          parameters=list(params), actor_user_id=actor_user_id, **values)
     message.status = MessageStatus.SENDING          # sent right here, so the worker must not pick it up
     message.attempts = 1
     message.next_attempt_at = now + timedelta(days=3650)
@@ -237,14 +248,16 @@ def send_test(db: Session, recipient: WhatsAppRecipient, template: str, actor_us
     return send_message(db, message, client=client, allow_retry=False)   # a test is not retried
 
 
-def serialize(message: WhatsAppMessage) -> dict:
-    def iso(value: datetime | None) -> str | None:
-        if value is None:
-            return None
-        return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).isoformat()
+def iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).isoformat()
 
+
+def serialize(message: WhatsAppMessage) -> dict:
     return {
         "id": message.id, "kind": message.kind, "status": message.status,
+        "recipient_type": message.recipient_type or "admin", "lead_key": message.lead_key,
         "recipient_id": message.recipient_id, "recipient_name": message.recipient_name, "to_phone": message.to_phone,
         "template_id": message.template_id, "language": message.language, "parameters": message.parameters,
         "source": message.source, "lead_id": message.lead_id, "lead_count": message.lead_count,

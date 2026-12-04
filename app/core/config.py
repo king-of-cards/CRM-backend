@@ -121,16 +121,25 @@ class Settings(BaseSettings):
     WHATSAPP_ALERTS_ENABLED: bool = False
     KWIKENGAGE_BASE_URL: str = "https://api.kwikengage.ai/send-message/v2"
     KWIKENGAGE_API_KEY: str = ""   # secret: only in .env, never in Git
-    # Approved template ids. Per lead: {{1}} vendor {{2}} lead name {{3}} phone {{4}} city {{5}} added by.
-    # Bulk upload: {{1}} vendor {{2}} number of leads {{3}} added by
+    # Approved template ids (parameter order: app/services/whatsapp_alerts.py, vendor_alerts.py).
+    # Admins, when a vendor adds leads (Vendor -> KOC). Per lead: {{1}} vendor {{2}} date {{3}} lead
+    # name {{4}} phone. Bulk upload: {{1}} date {{2}} vendor {{3}} number of leads
     KWIKENGAGE_LEAD_TEMPLATE_ID: str = ""
     KWIKENGAGE_BULK_TEMPLATE_ID: str = ""
+    # Vendors, when a KOC -> Vendors lead is assigned to them. Per lead: {{1}} vendor {{2}} lead name
+    # {{3}} phone {{4}} city {{5}} source {{6}} date. Summary: {{1}} date {{2}} vendor {{3}} number of
+    # leads {{4}} per source (e.g. "Spin 3, Wedding 1")
+    KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID: str = ""
+    KWIKENGAGE_VENDOR_BULK_TEMPLATE_ID: str = ""
     KWIKENGAGE_TEMPLATE_LANGUAGE: str = "en"
     # How "to" is sent: digits = 919845012345, e164 = +919845012345
     KWIKENGAGE_PHONE_FORMAT: Literal["digits", "e164"] = "digits"
     KWIKENGAGE_TIMEOUT_SECONDS: float = Field(default=15, gt=0)
     # The background sender checks the queue this often; 0 = off
     WHATSAPP_WORKER_SECONDS: int = Field(default=15, ge=0)
+    # Looks for leads newly assigned to vendors (automatic rules) this often, and after each sheet
+    # sync; 0 = only the manual assignments and uploads alert (app/services/vendor_alerts.py)
+    VENDOR_ALERT_SCAN_SECONDS: int = Field(default=120, ge=0)
     # Secret part of the delivery webhook URL given to KwikEngage:
     #   https://<your domain>/api/v1/whatsapp-alerts/webhook/delivery?token=<this>
     # Empty = the webhook is off.

@@ -1,0 +1,371 @@
+"""WhatsApp alerts to vendors (app/services/vendor_alerts.py): the vendors' numbers and switches, the
+change log (also of the admin list), and the alerts when KOC -> Vendors leads are assigned: go-live
+baseline, scans, manual assignments, uploads, the 7-day rule, never twice, no backlog.
+In-memory SQLite; KwikEngage is never really called."""
+import unittest
+from datetime import timedelta
+from unittest import mock
+
+import httpx
+from sqlmodel import Session, select
+
+from tests.test_crm_leads_api import API, ApiTestBase
+
+from app.core.config import settings
+from app.models.user import User
+from app.models.wedding_lead import WeddingLead
+from app.models.whatsapp_alert import (
+    AlertState, MessageKind, RecipientType, VendorLeadAlert, VendorWhatsAppNumber, WhatsAppChangeLog,
+    WhatsAppMessage,
+)
+from app.models.whatsapp_lead import WhatsAppLead
+from app.services import kwikengage, vendor_alerts, whatsapp_alerts
+
+WA = f"{API}/whatsapp-alerts"
+SETTINGS = {
+    "WHATSAPP_ALERTS_ENABLED": True, "KWIKENGAGE_API_KEY": "test-key",
+    "KWIKENGAGE_LEAD_TEMPLATE_ID": "lead_tpl", "KWIKENGAGE_BULK_TEMPLATE_ID": "bulk_tpl",
+    "KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID": "vendor_lead_tpl", "KWIKENGAGE_VENDOR_BULK_TEMPLATE_ID": "vendor_bulk_tpl",
+    "KWIKENGAGE_TEMPLATE_LANGUAGE": "en", "KWIKENGAGE_PHONE_FORMAT": "digits",
+}
+
+
+class VendorAlertBase(ApiTestBase, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.settings_patches = [mock.patch.object(settings, k, v) for k, v in SETTINGS.items()]
+        for p in self.settings_patches:
+            p.start()
+        with Session(self.engine) as s:
+            viewer = User(name="Viewer", email="viewer@example.com", hashed_password="x", role="viewer")
+            s.add(viewer)
+            s.commit()
+            s.refresh(viewer)
+            self.users["viewer"] = viewer
+        self.n = 0
+
+    def tearDown(self):
+        for p in self.settings_patches:
+            p.stop()
+        super().tearDown()
+
+    # ── helpers ──
+    def api(self, method, path, who="admin", **kw):
+        with self.logged_in(who):
+            return getattr(self.client, method)(f"{WA}{path}", **kw)
+
+    def add_number(self, vendor, phone, name="Owner", active=True) -> dict:
+        resp = self.api("post", f"/vendors/{self.vendor_ids[vendor]}/numbers",
+                        json={"name": name, "phone": phone, "is_active": active})
+        self.assertEqual(resp.status_code, 201, resp.text)
+        return resp.json()
+
+    def sheet_wedding(self, name, *, city="Bangalore", shared_with=None, age_days=0, seen_days=0) -> str:
+        """A wedding lead as the sheet sync saves it (Bangalore -> Phodeo automatically)."""
+        self.n += 1
+        now = whatsapp_alerts.utcnow()
+        key = f"wd{self.n:038d}"
+        with Session(self.engine) as s:
+            s.add(WeddingLead(sheet_key=key, origin="sheet", name=name, city=city, shared_with=shared_with,
+                              phone=f"91984560{self.n:04d}", phone_e164=f"+91984560{self.n:04d}", row_hash="",
+                              submitted_at=now - timedelta(days=age_days), first_seen_at=now - timedelta(days=seen_days),
+                              updated_at=now))
+            s.commit()
+        return key
+
+    def sheet_whatsapp(self, phone="971500000009") -> str:
+        self.n += 1
+        now = whatsapp_alerts.utcnow()
+        key = f"wa{self.n:038d}"
+        with Session(self.engine) as s:
+            s.add(WhatsAppLead(sheet_key=key, origin="sheet", country="UAE", phone=phone, phone_e164="+" + phone,
+                               row_hash="", submitted_at=now, first_seen_at=now, updated_at=now))
+            s.commit()
+        return key
+
+    def scan(self) -> dict:
+        with Session(self.engine) as s:
+            return vendor_alerts.scan(s)
+
+    def vendor_messages(self, vendor=None) -> list[WhatsAppMessage]:
+        with Session(self.engine) as s:
+            q = select(WhatsAppMessage).where(WhatsAppMessage.recipient_type == RecipientType.VENDOR,
+                                              WhatsAppMessage.kind != MessageKind.TEST)
+            if vendor:
+                q = q.where(WhatsAppMessage.vendor_id == self.vendor_ids[vendor])
+            return list(s.exec(q.order_by(WhatsAppMessage.id)).all())
+
+    def ledger(self, key, vendor) -> VendorLeadAlert | None:
+        with Session(self.engine) as s:
+            return s.exec(select(VendorLeadAlert).where(VendorLeadAlert.lead_key == key,
+                                                        VendorLeadAlert.vendor_id == self.vendor_ids[vendor])).first()
+
+    def log(self) -> list[WhatsAppChangeLog]:
+        with Session(self.engine) as s:
+            return list(s.exec(select(WhatsAppChangeLog).order_by(WhatsAppChangeLog.id)).all())
+
+
+class NumbersApiTests(VendorAlertBase):
+    def test_add_edit_pause_remove_with_log(self):
+        phodeo = self.vendor_ids["phodeo"]
+        n = self.add_number("phodeo", "98450 12345", "Owner")
+        self.assertEqual((n["phone"], n["vendor_id"], n["is_active"]), ("+919845012345", phodeo, True))
+        # Same number, another format: 409 for this vendor; another vendor may have it
+        self.assertEqual(self.api("post", f"/vendors/{phodeo}/numbers",
+                                  json={"name": "Again", "phone": "+91 9845012345"}).status_code, 409)
+        self.add_number("rj", "9845012345", "RJ owner")
+        resp = self.api("post", f"/vendors/{phodeo}/numbers", json={"name": "Bad", "phone": "12"})
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(self.api("post", "/vendors/9999/numbers", json={"name": "X", "phone": "9845012399"}).status_code, 404)
+
+        self.assertEqual(self.api("patch", f"/vendor-numbers/{n['id']}", json={"is_active": False}).json()["is_active"], False)
+        out = self.api("patch", f"/vendor-numbers/{n['id']}", json={"name": "Owner 2", "phone": "9845012346"}).json()
+        self.assertEqual((out["name"], out["phone"]), ("Owner 2", "+919845012346"))
+        self.assertEqual(self.api("patch", f"/vendor-numbers/{n['id']}", json={"name": "Owner 2"}).status_code, 200)  # no change
+        self.assertEqual(self.api("get", f"/vendors/{phodeo}/numbers").json()[0]["name"], "Owner 2")
+        self.assertEqual(self.api("delete", f"/vendor-numbers/{n['id']}").status_code, 204)
+        self.assertEqual(self.api("get", f"/vendors/{phodeo}/numbers").json(), [])
+        self.assertEqual(self.api("delete", f"/vendor-numbers/{n['id']}").status_code, 404)
+
+        rows = [r for r in self.log() if r.vendor_id == phodeo]
+        self.assertEqual([r.action for r in rows], ["added", "paused", "edited", "removed"])
+        self.assertIsNone(rows[0].before)
+        self.assertEqual(rows[0].after["phone"], "+919845012345")
+        self.assertEqual((rows[1].before["is_active"], rows[1].after["is_active"]), (True, False))
+        self.assertEqual((rows[2].before["name"], rows[2].after["name"]), ("Owner", "Owner 2"))
+        self.assertEqual((rows[3].before["phone"], rows[3].after), ("+919845012346", None))
+        self.assertEqual({r.actor_name for r in rows}, {"Admin"})
+
+        resp = self.api("get", "/log", params={"kind": "vendor_number", "vendor_id": phodeo})
+        self.assertEqual([i["action"] for i in resp.json()["items"]], ["removed", "edited", "paused", "added"])
+
+    def test_who_may_do_what(self):
+        phodeo = self.vendor_ids["phodeo"]
+        n = self.add_number("phodeo", "9845012345")
+        for path in ("/vendors", f"/vendors/{phodeo}/numbers", "/log", "/vendor-lead-alerts", "/status"):
+            self.assertEqual(self.api("get", path, who="viewer").status_code, 200, path)
+            self.assertEqual(self.api("get", path, who="phodeo").status_code, 403, path)
+        self.assertEqual(self.api("post", f"/vendors/{phodeo}/numbers", who="viewer",
+                                  json={"name": "X", "phone": "9845012399"}).status_code, 403)
+        self.assertEqual(self.api("patch", f"/vendor-numbers/{n['id']}", who="phodeo", json={"is_active": False}).status_code, 403)
+        self.assertEqual(self.api("put", f"/vendors/{phodeo}/alerts", who="viewer", json={"enabled": False}).status_code, 403)
+
+    def test_vendor_switch_is_logged_once_per_change(self):
+        phodeo = self.vendor_ids["phodeo"]
+        self.add_number("phodeo", "9845012345")
+        self.assertEqual(self.api("put", f"/vendors/{phodeo}/alerts", json={"enabled": False}).json()["alerts_enabled"], False)
+        self.api("put", f"/vendors/{phodeo}/alerts", json={"enabled": False})            # no change: not logged
+        self.api("put", f"/vendors/{phodeo}/alerts", json={"enabled": True})
+        rows = [r for r in self.log() if r.kind == "vendor_alerts"]
+        self.assertEqual([(r.action, r.before, r.after) for r in rows],
+                         [("alerts_off", {"alerts_enabled": True}, {"alerts_enabled": False}),
+                          ("alerts_on", {"alerts_enabled": False}, {"alerts_enabled": True})])
+        vendors = {v["vendor_id"]: v for v in self.api("get", "/vendors").json()}
+        self.assertEqual((vendors[phodeo]["alerts_enabled"], vendors[phodeo]["active_numbers"]), (True, 1))
+
+    def test_admin_numbers_are_edited_and_logged_too(self):
+        r = self.api("post", "/recipients", json={"name": "Owner", "phone": "9900000001"}).json()
+        self.assertEqual(self.api("patch", f"/recipients/{r['id']}", json={"name": "Boss", "phone": "9900000002"}).json()["phone"],
+                         "+919900000002")
+        self.api("patch", f"/recipients/{r['id']}", json={"is_active": False})
+        self.api("patch", f"/recipients/{r['id']}", json={"is_active": True})
+        self.assertEqual(self.api("post", "/recipients", json={"name": "Dup", "phone": "+919900000002"}).status_code, 409)
+        self.api("delete", f"/recipients/{r['id']}")
+        rows = [x for x in self.log() if x.kind == "admin_number"]
+        self.assertEqual([x.action for x in rows], ["added", "edited", "paused", "resumed", "removed"])
+        self.assertEqual((rows[1].before["name"], rows[1].after["name"], rows[1].after["phone"]),
+                         ("Owner", "Boss", "+919900000002"))
+        self.assertEqual(rows[4].before["name"], "Boss")
+
+    def test_test_send_to_a_vendor_number_is_logged(self):
+        n = self.add_number("phodeo", "9845012345")
+        with mock.patch.object(kwikengage.httpx, "post", return_value=httpx.Response(
+                200, json={"status": "success", "message_id": "t-1"})) as post, \
+                mock.patch.object(settings, "WHATSAPP_ALERTS_ENABLED", False):
+            resp = self.api("post", f"/vendor-numbers/{n['id']}/test", json={"template": "bulk"})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        out = resp.json()
+        self.assertEqual((out["kind"], out["recipient_type"], out["status"], out["template_id"]),
+                         ("test", "vendor", "sent", "vendor_bulk_tpl"))
+        self.assertEqual(out["parameters"][1:], ["Phodeo", "4", "Spin 3, Wedding 1"])
+        self.assertEqual(post.call_count, 1)
+        test_log = [r for r in self.log() if r.action == "test"]
+        self.assertEqual((test_log[0].kind, test_log[0].after["template"], test_log[0].after["status"]),
+                         ("vendor_number", "bulk", "accepted"))
+        with mock.patch.object(settings, "KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID", ""):
+            self.assertEqual(self.api("post", f"/vendor-numbers/{n['id']}/test", json={"template": "lead"}).status_code, 400)
+        # The admin test send is logged too
+        r = self.api("post", "/recipients", json={"name": "Owner", "phone": "9900000001"}).json()
+        with mock.patch.object(kwikengage.httpx, "post", side_effect=httpx.ConnectError("down")):
+            self.assertEqual(self.api("post", "/test", json={"recipient_id": r["id"]}).json()["status"], "failed")
+        last = self.log()[-1]
+        self.assertEqual((last.kind, last.action, last.after["status"]), ("admin_number", "test", "failed"))
+
+
+class AlertTests(VendorAlertBase):
+    def setUp(self):
+        super().setUp()
+        self.add_number("phodeo", "9845012345", "Phodeo owner")
+        self.add_number("phodeo", "9845012346", "Phodeo manager")
+        self.add_number("phodeo", "9845012347", "Paused", active=False)
+        self.add_number("rj", "9845022222", "RJ owner")
+        self.old = self.sheet_wedding("Existing")                       # exists at go-live
+        self.assertEqual(self.scan()["wedding"], {"baseline": 1})       # first scan: go-live, nothing sent
+
+    def test_existing_leads_never_alert_and_new_ones_do_once(self):
+        self.assertEqual(self.vendor_messages(), [])
+        self.assertEqual(self.ledger(self.old, "phodeo").state, AlertState.BASELINE)
+        key = self.sheet_wedding("Asha")                                # a new sheet lead: Phodeo automatically
+        self.scan()
+        msgs = self.vendor_messages()
+        self.assertEqual([m.recipient_name for m in msgs], ["Phodeo manager", "Phodeo owner"])   # active numbers only
+        m = msgs[0]
+        self.assertEqual((m.kind, m.template_id, m.source, m.lead_key, m.vendor_id),
+                         ("vendor_assigned", "vendor_lead_tpl", "wedding", key, self.vendor_ids["phodeo"]))
+        self.assertEqual(m.parameters[:5], ["Phodeo", "Asha", "919845600002", "Bangalore", "Wedding"])
+        self.assertEqual(m.parameters[5], whatsapp_alerts.today_label())
+        self.assertEqual(self.ledger(key, "phodeo").state, AlertState.ALERTED)
+        self.scan()                                                     # never twice
+        self.assertEqual(len(self.vendor_messages()), 2)
+        # In the log, filtered by vendor
+        items = self.api("get", "/messages", params={"recipient_type": "vendor",
+                                                     "vendor_id": self.vendor_ids["phodeo"]}).json()["items"]
+        self.assertEqual({(i["recipient_type"], i["lead_key"]) for i in items}, {("vendor", key)})
+        self.assertEqual(self.api("get", "/messages", params={"recipient_type": "admin"}).json()["total"], 0)
+
+    def test_several_new_leads_in_one_scan_send_one_summary_per_vendor(self):
+        self.sheet_wedding("A")
+        self.sheet_wedding("B")
+        self.sheet_wedding("C", city="Mumbai", shared_with="RJ")       # sheet vendor RJ
+        self.sheet_whatsapp()                                           # OHP: no numbers
+        counts = self.scan()["new"]
+        self.assertEqual((counts["alerted"], counts["no_numbers"], counts["messages"]), (3, 1, 3))
+        phodeo = self.vendor_messages("phodeo")
+        self.assertEqual([m.kind for m in phodeo], ["vendor_assigned_bulk"] * 2)
+        self.assertEqual(phodeo[0].parameters[1:], ["Phodeo", "2", "Wedding 2"])
+        self.assertEqual((phodeo[0].template_id, phodeo[0].lead_count, phodeo[0].lead_key), ("vendor_bulk_tpl", 2, None))
+        rj = self.vendor_messages("rj")
+        self.assertEqual([(m.kind, m.parameters[1]) for m in rj], [("vendor_assigned", "C")])
+
+    def test_old_leads_do_not_alert_automatically(self):
+        stale = self.sheet_wedding("Ten days", age_days=10)             # submitted 10 days ago
+        before = self.sheet_wedding("Before go-live", seen_days=1)      # first seen before go-live, a new pair
+        self.scan()
+        self.assertEqual(self.vendor_messages(), [])
+        self.assertEqual(self.ledger(stale, "phodeo").state, AlertState.OLD_LEAD)
+        self.assertEqual(self.ledger(before, "phodeo").state, AlertState.OLD_LEAD)
+
+    def test_manual_assignment_always_alerts_once(self):
+        stale = self.sheet_wedding("Old one", age_days=30)
+        self.scan()
+        self.assertEqual(self.ledger(stale, "phodeo").state, AlertState.OLD_LEAD)
+        rj = self.vendor_ids["rj"]
+        with self.logged_in("admin"):
+            self.assertEqual(self.client.post(f"{API}/leads/wedding/{stale}/vendors/{rj}").status_code, 200)
+        msgs = self.vendor_messages("rj")
+        self.assertEqual([(m.kind, m.lead_key, m.actor_user_id) for m in msgs],
+                         [("vendor_assigned", stale, self.admin.id)])
+        self.assertEqual(self.ledger(stale, "rj").trigger, "manual")
+        # Phodeo was kept (pinned as manual), not newly assigned: nothing for Phodeo
+        self.assertEqual(self.vendor_messages("phodeo"), [])
+        # Removed and given back: not a second time
+        with self.logged_in("admin"):
+            self.client.delete(f"{API}/leads/wedding/{stale}/vendors/{rj}")
+            self.client.put(f"{API}/leads/wedding/{stale}/crm", json={"vendor_ids": [rj]})
+        self.scan()
+        self.assertEqual(len(self.vendor_messages("rj")), 1)
+        # A manual assignment of a lead whose pair was only recorded (old_lead) alerts now
+        with self.logged_in("admin"):
+            self.client.put(f"{API}/leads/wedding/{stale}/crm", json={"vendor_ids": [self.vendor_ids['phodeo']]})
+        self.assertEqual([m.lead_key for m in self.vendor_messages("phodeo")], [stale] * 2)
+        self.assertEqual(self.ledger(stale, "phodeo").state, AlertState.ALERTED)
+
+    def test_disabled_and_switched_off_vendors_get_no_backlog(self):
+        with mock.patch.object(settings, "WHATSAPP_ALERTS_ENABLED", False):
+            off = self.sheet_wedding("While disabled")
+            self.scan()
+        self.assertEqual(self.ledger(off, "phodeo").state, AlertState.ALERTS_OFF)
+        self.api("put", f"/vendors/{self.vendor_ids['phodeo']}/alerts", json={"enabled": False})
+        switched = self.sheet_wedding("While switched off")
+        self.scan()
+        self.assertEqual(self.ledger(switched, "phodeo").state, AlertState.VENDOR_OFF)
+        self.api("put", f"/vendors/{self.vendor_ids['phodeo']}/alerts", json={"enabled": True})
+        self.scan()
+        self.assertEqual(self.vendor_messages(), [])                    # nothing sent later
+        with mock.patch.object(settings, "KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID", ""):
+            missing = self.sheet_wedding("No template")
+            self.scan()
+        self.assertEqual(self.ledger(missing, "phodeo").state, AlertState.NO_TEMPLATE)
+        self.assertEqual(self.vendor_messages(), [])
+        states = {i["state"] for i in self.api("get", "/vendor-lead-alerts",
+                                               params={"vendor_id": self.vendor_ids["phodeo"]}).json()["items"]}
+        self.assertEqual(states, {"baseline", "alerts_off", "vendor_off", "no_template"})
+
+    def test_an_upload_sends_one_summary_per_vendor_at_once(self):
+        rows = [{"row": 2, "values": {"phone": "9845011111", "name": "Up one", "city": "Bangalore",
+                                      "submitted_at": "", "assigned_to": "Automatic"}},
+                {"row": 3, "values": {"phone": "9845011112", "name": "Up two", "city": "Bangalore",
+                                      "assigned_to": "Automatic"}},
+                {"row": 4, "values": {"phone": "9845011113", "name": "Too old", "city": "Bangalore",
+                                      "submitted_at": "01-10-2026 10:00", "assigned_to": "Automatic"}}]
+        with self.logged_in("admin"):
+            resp = self.client.post(f"{API}/crm-leads/wedding/import", json={"rows": rows})
+        self.assertEqual(resp.json()["counts"]["imported"], 3, resp.text)
+        msgs = self.vendor_messages("phodeo")                           # before any scan
+        self.assertEqual([m.kind for m in msgs], ["vendor_assigned_bulk"] * 2)
+        self.assertEqual(msgs[0].parameters[2:], ["2", "Wedding 2"])
+        with Session(self.engine) as s:
+            triggers = {(a.trigger, a.state) for a in s.exec(select(VendorLeadAlert).where(VendorLeadAlert.trigger == "import"))}
+        self.assertEqual(triggers, {("import", "alerted"), ("import", "old_lead")})
+        self.scan()
+        self.assertEqual(len(self.vendor_messages()), 2)
+
+    def test_a_single_add_alerts(self):
+        with self.logged_in("admin"):
+            resp = self.client.post(f"{API}/crm-leads/wedding", json={"values": {
+                "phone": "9845011199", "name": "Added", "city": "Bangalore", "submitted_at": "01-10-2026 10:00"}})
+        self.assertEqual(resp.status_code, 201, resp.text)
+        msgs = self.vendor_messages("phodeo")
+        self.assertEqual([(m.kind, m.parameters[1]) for m in msgs], [("vendor_assigned", "Added")] * 2)
+
+    def test_the_same_pair_twice_is_recorded_once(self):
+        key = self.sheet_wedding("Twice")
+        with Session(self.engine) as s:
+            for _ in range(2):
+                vendor_alerts.on_assigned(s, "wedding", {key: [(self.vendor_ids["phodeo"], "suggested")]},
+                                          manual=False, trigger="scan")
+        self.assertEqual(len(self.vendor_messages()), 2)                # 2 numbers, once
+        with Session(self.engine) as s:
+            self.assertEqual(len(s.exec(select(VendorLeadAlert).where(VendorLeadAlert.lead_key == key)).all()), 1)
+
+    def test_spin_workflow_lead(self):
+        import tests.test_crm_leads_api as base
+
+        def row(lead_id, created):
+            return {"id": lead_id, "name": f"Spin {lead_id}", "phone": f"98450{lead_id:05d}",
+                    "created_at": created.replace(tzinfo=None, microsecond=0).isoformat(), "branch_id": 4}
+
+        now = whatsapp_alerts.utcnow()
+        rows = base.WORKFLOW_ROWS + [row(777, now + timedelta(seconds=5)),        # after go-live
+                                     row(778, now - timedelta(minutes=5))]        # before go-live (the workflow was down)
+        with mock.patch.object(base, "WORKFLOW_ROWS", rows):
+            self.scan()
+        branch_vendor = next(name for name, vid in self.vendor_ids.items() if self.ledger("777", name))
+        self.assertEqual(self.ledger("777", branch_vendor).how, "branch")
+        self.assertEqual(self.ledger("778", branch_vendor).state, AlertState.OLD_LEAD)
+        self.assertEqual({self.ledger("101", v).state for v in self.vendor_ids if self.ledger("101", v)},
+                         {AlertState.BASELINE})                                      # there at go-live
+        msgs = [m for m in self.vendor_messages() if m.lead_key == "777"]
+        self.assertTrue(msgs)
+        self.assertEqual(msgs[0].parameters[1:5], ["Spin 777", "9845000777", "Bangalore", "Spin"])
+
+    def test_status(self):
+        out = self.api("get", "/status").json()
+        self.assertEqual((out["vendor_lead_template_id"], out["vendor_bulk_template_id"], out["active_vendor_numbers"],
+                          out["vendors_alerts_off"], out["vendor_new_lead_days"]),
+                         ("vendor_lead_tpl", "vendor_bulk_tpl", 3, 0, 7))
+        self.assertEqual(set(out["vendor_alerts_started"]), {"spin", "whatsapp", "wedding", "wedding_planner"})
+
+
+if __name__ == "__main__":
+    unittest.main()

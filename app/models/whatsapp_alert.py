@@ -2,10 +2,16 @@
 
 Not to be confused with app/models/whatsapp_lead.py (leads that come in from the WhatsApp sheet).
 
-  crm_whatsapp_recipients   the predefined list of numbers that get an alert when a vendor adds leads
-  crm_whatsapp_messages     the outbox: one row per message per recipient. Requests only add rows;
-                            the background worker (app/services/whatsapp_worker.py) sends them and
-                            records the result, retrying when KwikEngage is down.
+  crm_whatsapp_recipients        the predefined list of numbers that get an alert when a vendor adds leads
+  crm_vendor_whatsapp_numbers    each vendor's numbers: alerted when a KOC -> Vendors lead is assigned to it
+  crm_vendor_alert_settings      a vendor's alerts switch (no row = on)
+  crm_whatsapp_change_log        every change to both lists and the switches, with before / after values
+  crm_vendor_lead_alerts         one row per (lead, vendor) ever handled: alerted or why not. The unique
+                                 key is what makes "never twice" hold (app/services/vendor_alerts.py)
+  crm_vendor_alert_baselines     per source: when vendor alerts started (leads seen before never alert)
+  crm_whatsapp_messages          the outbox: one row per message per recipient. Requests only add rows;
+                                 the background worker (app/services/whatsapp_worker.py) sends them and
+                                 records the result, retrying when KwikEngage is down.
 
 All datetimes are timezone-aware UTC (SQLModel stores them as UTC), from whatsapp_alerts.utcnow().
 """
@@ -13,7 +19,9 @@ from datetime import datetime
 from typing import Literal
 
 from pydantic import ConfigDict, field_validator
-from sqlalchemy import JSON, Column, Index, Text
+from typing import Any
+
+from sqlalchemy import JSON, Column, Index, Text, UniqueConstraint
 from sqlmodel import Field, SQLModel
 
 
@@ -27,7 +35,26 @@ class MessageStatus:
 class MessageKind:
     VENDOR_LEAD = "vendor_lead"     # one lead added: the per-lead template
     VENDOR_BULK = "vendor_bulk"     # several leads uploaded at once: the summary template
-    TEST = "test"                   # POST /whatsapp-alerts/test
+    TEST = "test"                   # POST /whatsapp-alerts/test, /vendor-numbers/{id}/test
+    VENDOR_ASSIGNED = "vendor_assigned"              # to a vendor: one lead assigned to it
+    VENDOR_ASSIGNED_BULK = "vendor_assigned_bulk"    # to a vendor: several at once (the summary)
+
+
+class RecipientType:
+    ADMIN = "admin"         # crm_whatsapp_recipients
+    VENDOR = "vendor"       # crm_vendor_whatsapp_numbers
+
+
+class AlertState:
+    """crm_vendor_lead_alerts.state: what happened to a (lead, vendor) pair. Only "alerted" sent
+    anything; every other state is final too (no backlog is sent later)."""
+    ALERTED = "alerted"         # messages queued
+    BASELINE = "baseline"       # the vendor already had the lead when alerts started for the source
+    OLD_LEAD = "old_lead"       # automatic / upload: arrived before alerts started or > 7 days ago
+    ALERTS_OFF = "alerts_off"   # WHATSAPP_ALERTS_ENABLED=false
+    VENDOR_OFF = "vendor_off"   # the vendor's alerts switch is off
+    NO_NUMBERS = "no_numbers"   # the vendor has no active number
+    NO_TEMPLATE = "no_template" # the vendor template id is not set
 
 
 # ── Tables ─────────────────────────────────────────────────────────────
@@ -53,6 +80,7 @@ class WhatsAppMessage(SQLModel, table=True):
 
     id: int | None = Field(default=None, primary_key=True)
     kind: str = Field(max_length=20)                         # MessageKind
+    recipient_type: str = Field(default=RecipientType.ADMIN, max_length=10)   # RecipientType
     # Recipient as it was when queued (the recipient may be edited or deleted later)
     recipient_id: int | None = None                          # no foreign key: the log outlives recipients
     recipient_name: str = Field(max_length=100)
@@ -62,7 +90,8 @@ class WhatsAppMessage(SQLModel, table=True):
     parameters: list[str] = Field(default_factory=list, sa_column=Column(JSON))   # {{1}}, {{2}}, ...
     # What triggered it
     source: str | None = Field(default=None, max_length=30)  # "vendor_to_koc"
-    lead_id: int | None = None                               # per-lead messages only
+    lead_id: int | None = None                               # per-lead messages only (Vendor -> KOC)
+    lead_key: str | None = Field(default=None, max_length=100)   # per-lead vendor alerts (KOC -> Vendors)
     lead_count: int = 1
     vendor_id: int | None = None
     actor_user_id: int | None = None
@@ -84,6 +113,76 @@ class WhatsAppMessage(SQLModel, table=True):
     delivered_at: datetime | None = None
     read_at: datetime | None = None
     delivery_updated_at: datetime | None = None
+
+
+class VendorWhatsAppNumber(SQLModel, table=True):
+    __tablename__ = "crm_vendor_whatsapp_numbers"
+    __table_args__ = (UniqueConstraint("vendor_id", "phone_e164", name="uq_crm_vendor_whatsapp_numbers_vendor_phone"),)
+
+    id: int | None = Field(default=None, primary_key=True)
+    vendor_id: int = Field(foreign_key="crm_vendors.id", index=True)
+    name: str = Field(max_length=100)
+    phone_e164: str = Field(max_length=20)
+    is_active: bool = Field(default=True)                    # false = paused
+    created_by: int | None = None
+    created_at: datetime
+    updated_by: int | None = None
+    updated_at: datetime
+
+
+class VendorAlertSetting(SQLModel, table=True):
+    """A vendor's WhatsApp alerts switch. No row = on."""
+    __tablename__ = "crm_vendor_alert_settings"
+
+    vendor_id: int = Field(primary_key=True, foreign_key="crm_vendors.id", sa_column_kwargs={"autoincrement": False})
+    alerts_enabled: bool = Field(default=True)
+    updated_by: int | None = None
+    updated_at: datetime
+
+
+class WhatsAppChangeLog(SQLModel, table=True):
+    """Every change to the admin numbers, the vendor numbers and the vendor switches, and every test send."""
+    __tablename__ = "crm_whatsapp_change_log"
+
+    id: int | None = Field(default=None, primary_key=True)
+    kind: str = Field(max_length=20, index=True)            # admin_number | vendor_number | vendor_alerts
+    number_id: int | None = Field(default=None, index=True)   # crm_whatsapp_recipients / crm_vendor_whatsapp_numbers id
+    vendor_id: int | None = Field(default=None, index=True)
+    action: str = Field(max_length=20)    # added | edited | paused | resumed | removed | test | alerts_on | alerts_off
+    before: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON))
+    after: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON))
+    actor_user_id: int | None = None
+    actor_name: str = Field(max_length=100)
+    created_at: datetime = Field(index=True)
+
+
+class VendorLeadAlert(SQLModel, table=True):
+    __tablename__ = "crm_vendor_lead_alerts"
+    __table_args__ = (
+        UniqueConstraint("source", "lead_key", "vendor_id", name="uq_crm_vendor_lead_alerts_lead_vendor"),
+        Index("ix_crm_vendor_lead_alerts_vendor_created", "vendor_id", "created_at"),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    source: str = Field(max_length=30)                      # spin | whatsapp | wedding | wedding_planner
+    lead_key: str = Field(max_length=100)
+    vendor_id: int
+    state: str = Field(max_length=20)                       # AlertState
+    how: str | None = Field(default=None, max_length=20)    # manual, branch, sheet, suggested, partner
+    trigger: str = Field(max_length=20)                     # baseline | scan | manual | added | import
+    message_id: int | None = None                           # the first message queued (no FK: messages are cleaned up)
+    message_count: int = 0
+    actor_user_id: int | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class VendorAlertBaseline(SQLModel, table=True):
+    __tablename__ = "crm_vendor_alert_baselines"
+
+    source: str = Field(primary_key=True, max_length=30)
+    started_at: datetime                                    # go-live: leads seen before it never alert
+    pairs: int = 0                                          # (lead, vendor) pairs recorded as "baseline"
 
 
 class WhatsAppWebhookEvent(SQLModel, table=True):
@@ -135,3 +234,22 @@ class SendTestBody(SQLModel):
     recipient_id: int
     template: Literal["lead", "bulk"] = Field(
         default="lead", description="lead: the per-lead template; bulk: the bulk-upload template")
+
+
+class VendorNumberCreate(RecipientCreate):
+    pass
+
+
+class VendorNumberUpdate(RecipientUpdate):
+    pass
+
+
+class VendorAlertsSwitch(SQLModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+
+
+class VendorTestBody(SQLModel):
+    model_config = ConfigDict(extra="forbid")
+    template: Literal["lead", "bulk"] = Field(
+        default="lead", description="lead: the vendor per-lead template; bulk: the vendor summary template")
