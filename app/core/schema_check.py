@@ -24,6 +24,7 @@ MIGRATIONS = {
     "crm_vendor_lead_alerts": "migrations/2026-12-07_vendor_lead_alerts_fix.sql",
     "crm_whatsapp_contacts": "migrations/2026-12-08_whatsapp_contacts_templates.sql",
     "crm_whatsapp_templates": "migrations/2026-12-08_whatsapp_contacts_templates.sql",
+    "crm_whatsapp_owner_settings": "migrations/2026-12-09_whatsapp_dhruva_owner.sql",
 }
 
 _complete: set[tuple[int, str]] = set()     # (engine, table) found complete

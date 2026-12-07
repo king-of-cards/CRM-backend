@@ -264,6 +264,36 @@ class StoreVisitTests(SharedLeadAlertBase):
         rows = self.messages(MessageKind.STORE_VISIT)
         self.assertEqual(sorted((r.lead_key, r.recipient_name) for r in rows),
                          [("960", "Jayanagar only"), ("960", "Owner"), ("961", "Chamrajpet only"), ("961", "Owner")])
+    def test_dhruva_contacts_get_dhruvas_alerts_only(self):
+        d = self.api("post", "/contacts", json={"name": "Dhruva desk", "phone": "9845000007", "owner": "dhruva",
+                                                "all_branches": False, "branch_ids": ["1"]}).json()
+        self.add_number("phodeo", "9845000001")
+        # Upload summaries: Dhruva's go to the Dhruva contact (no branch) + KOC; Phodeo's not to Dhruva's
+        self.assertEqual(self.dhruva_add(name="Two phones", phones=["9845033301", "9845033302"]).status_code, 201)
+        self.assertEqual(self.vtk_add().status_code, 201)
+        self.assertEqual([(r.source, r.recipient_type, r.recipient_name) for r in self.messages(MessageKind.UPLOAD_SUMMARY)],
+                         [("dhruva", "dhruva", "Dhruva desk"), ("dhruva", "admin", "Owner"),
+                          ("vendor_to_koc", "vendor", "Owner"), ("vendor_to_koc", "admin", "Owner")])
+        # Store visits: the Dhruva contact's branch list applies (Chamrajpet only)
+        go_live = self.start()
+        self.visit(610, "9845033302", go_live + timedelta(minutes=1), branch="4")
+        self.visit(611, "9845033301", go_live + timedelta(minutes=2), branch="1")
+        self.visit(612, "9845012345", go_live + timedelta(minutes=3), branch="1")     # Phodeo's lead
+        self.scan()
+        self.assertEqual(sorted((r.lead_key, r.recipient_type) for r in self.messages(MessageKind.STORE_VISIT)),
+                         [("610", "admin"), ("611", "admin"), ("611", "dhruva"), ("612", "admin"), ("612", "vendor")])
+        # Paused, and no KOC contact: recorded as vendor_off (the owner paused), nothing sent later
+        self.api("put", "/dhruva/paused", json={"paused": True})
+        self.api("patch", f"/contacts/{self.koc_id}", json={"is_active": False})
+        self.visit(613, "9845033301", go_live + timedelta(minutes=4), branch="1")
+        self.scan()
+        self.assertEqual(self.ledger()[-1].state, VisitState.VENDOR_OFF)
+        self.api("put", "/dhruva/paused", json={"paused": False})
+        self.scan()
+        self.assertEqual(len([r for r in self.messages(MessageKind.STORE_VISIT) if r.lead_key == "613"]), 0)
+        self.assertEqual(self.api("get", "/messages", params={"recipient_type": "dhruva"}).json()["total"], 2)
+        self.assertEqual(d["owner"], "dhruva")
+
     def test_old_visits_are_not_read(self):
         self.assertEqual(self.vtk_add().status_code, 201)
         self.share_at("9845012345", datetime(2026, 2, 1, tzinfo=timezone.utc))

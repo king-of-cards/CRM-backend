@@ -13,7 +13,8 @@ template rows; contacts with those toggles on).
        {{4}} uploaded to the CRM (saved)
    Sent even when {{4}} is 0. A single add is summarised only when the lead was saved or is already with
    KOC (a 409 duplicate or a 422 sends nothing). To: the KOC contacts with the toggle on and, for
-   Vendor -> KOC, that vendor's contacts with the toggle on (unless the vendor is paused). No branch.
+   Vendor -> KOC, that vendor's contacts with the toggle on (unless the vendor is paused); for Dhruva -> KOC,
+   the Dhruva contacts with the toggle on (unless Dhruva is paused). No branch.
 
 2. Store visit (template store_visit), found by scan_visits() inside the vendor alert scan
    (app/services/vendor_alerts.py, every VENDOR_ALERT_SCAN_SECONDS). Every spin workflow row with a phone
@@ -29,7 +30,7 @@ template rows; contacts with those toggles on).
    a vendor that shared the same phone twice still gets one message. "Visited <branch> on <date>" is
    logged in the activity of every matching shared lead. To: the contacts with the toggle on whose
    branches include the visit's branch: Vendor -> KOC: the vendor's (unless paused) + KOC's; Dhruva -> KOC:
-   KOC's.
+   Dhruva's (unless Dhruva is paused) + KOC's. vendor_off: the owner (vendor or Dhruva) paused, nobody else.
 
 No parameter is ever empty. While WHATSAPP_ALERTS_ENABLED is false or the template is off / has no id,
 nothing is queued: upload summaries are simply not sent; visits are recorded (alerts_off / no_template)
@@ -126,7 +127,7 @@ def queue_upload_summary(db: Session, *, flow: str, vendor: Vendor | None, total
             return 0
         vendor_id = vendor.id if flow == FLOW_VTK and vendor is not None else None
         owner = vendor.name if vendor_id is not None else DHRUVA_NAME
-        targets = whatsapp_contacts.recipients(db, AlertType.UPLOAD_SUMMARY, vendor_id)
+        targets = whatsapp_contacts.recipients(db, AlertType.UPLOAD_SUMMARY, vendor_id, dhruva=flow == FLOW_DHRUVA)
         if not targets:
             return 0
         messages = _messages(targets, whatsapp_alerts.utcnow(), kind=MessageKind.UPLOAD_SUMMARY,
@@ -278,14 +279,16 @@ def _record(db: Session, groups, now: datetime) -> dict[str, int]:
         elif template is None:
             state = VisitState.NO_TEMPLATE
         else:
-            targets = whatsapp_contacts.recipients(db, AlertType.STORE_VISIT, vendor_id, visit.branch_id)
+            targets = whatsapp_contacts.recipients(db, AlertType.STORE_VISIT, vendor_id, visit.branch_id,
+                                                   dhruva=flow == FLOW_DHRUVA)
             if targets:
                 state = VisitState.ALERTED
                 messages = _messages(targets, now, kind=MessageKind.STORE_VISIT,
                                      template_id=template.template_id, language=template.language, source=flow,
                                      vendor_id=vendor_id, lead_id=leads[0].lead_id, lead_key=visit.id,
                                      lead_count=len(leads), actor_user_id=None, parameters=params)
-            elif whatsapp_contacts.is_paused(db, vendor_id):     # nobody: the vendor paused, no KOC contact
+            elif (whatsapp_contacts.dhruva_paused(db) if flow == FLOW_DHRUVA
+                  else whatsapp_contacts.is_paused(db, vendor_id)):   # nobody: the owner paused, no KOC contact
                 state = VisitState.VENDOR_OFF
             else:
                 state = VisitState.NO_NUMBERS

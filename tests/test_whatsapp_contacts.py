@@ -148,6 +148,115 @@ class RoutingTests(VendorAlertBase):
             self.assertEqual(s.exec(select(WhatsAppMessage)).all(), [])
 
 
+class DhruvaOwnerTests(VendorAlertBase):
+    """Dhruva as an owner of contacts: only Dhruva's alerts, never vendor ones; paused; the API."""
+
+    def who(self, alert, vendor_id, branch=None, dhruva=False) -> list[str]:
+        with Session(self.engine) as s:
+            return [c.name for c in wc.recipients(s, alert, vendor_id, branch, dhruva=dhruva)]
+
+    def add(self, **body):
+        return self.api("post", "/contacts", json={"name": "X", "phone": "9845011111", **body})
+
+    def names(self, **query) -> list[str]:
+        return [c["name"] for c in self.api("get", "/contacts", params=query).json()]
+
+    def test_routing_and_pause(self):
+        p = self.vendor_ids["phodeo"]
+        add_contacts(self.engine,
+                     contact("KOC all", "+919900000001", alerts={"vendor_lead": True}),
+                     contact("Dhruva all", "+919900000002", owner="dhruva"),
+                     contact("Dhruva Chamrajpet", "+919900000003", owner="dhruva", branches=[1]),
+                     contact("Dhruva forced", "+919900000004", owner="dhruva",        # toggles forced on in the db
+                             alerts={"vendor_lead": True, "vendor_bulk": True}),
+                     contact("Phodeo", "+919845000001", vendor_id=p))
+        self.assertEqual(self.who("upload_summary", None, dhruva=True),
+                         ["Dhruva all", "Dhruva Chamrajpet", "Dhruva forced", "KOC all"])
+        self.assertEqual(self.who("store_visit", None, "4", dhruva=True), ["Dhruva all", "Dhruva forced", "KOC all"])
+        self.assertEqual(self.who("upload_summary", p), ["Phodeo", "KOC all"])                    # not Dhruva's
+        self.assertEqual(self.who("store_visit", p, "1"), ["Phodeo", "KOC all"])
+        self.assertEqual(self.who("vendor_lead", p, "4"), ["Phodeo", "KOC all"])                  # never Dhruva's
+        self.assertEqual(self.who("vendor_bulk", None, dhruva=True), [])
+        self.assertEqual(self.who("upload_summary", None), ["KOC all"])                           # no owner given
+        before = self.api("get", "/contacts", params={"owner": "dhruva"}).json()
+        self.assertEqual(self.api("put", "/dhruva/paused", json={"paused": True}).json(), {"paused": True})
+        self.assertEqual(self.who("upload_summary", None, dhruva=True), ["KOC all"])              # KOC still
+        self.assertEqual(self.who("upload_summary", p), ["Phodeo", "KOC all"])                    # vendors untouched
+        self.api("put", "/dhruva/paused", json={"paused": False})
+        self.assertEqual(self.api("get", "/contacts", params={"owner": "dhruva"}).json(), before)  # toggles kept
+        self.assertEqual(len(self.who("upload_summary", None, dhruva=True)), 4)
+
+    def test_add_edit_move_filter_and_status(self):
+        d = self.add(owner="dhruva", name="Dhruva desk")
+        self.assertEqual(d.status_code, 201, d.text)
+        d = d.json()
+        self.assertEqual((d["owner"], d["vendor_id"], d["vendor_name"], d["alerts"]),
+                         ("dhruva", None, None, {"upload_summary": True, "store_visit": True, "vendor_lead": False,
+                                                 "vendor_bulk": False}))
+        dup = self.add(owner="dhruva", phone="+91 98450 11111")
+        self.assertEqual((dup.status_code, dup.json()["detail"]), (409, "This number is already a Dhruva contact"))
+        self.assertEqual(self.add(name="Same number, KOC").status_code, 201)                    # another owner
+        for body in ({"owner": "dhruva", "vendor_id": self.vendor_ids["phodeo"], "phone": "9845011112"},
+                     {"owner": "koc", "vendor_id": self.vendor_ids["phodeo"], "phone": "9845011112"},
+                     {"owner": "vendor", "phone": "9845011112"},
+                     {"owner": "nobody", "phone": "9845011112"},
+                     {"owner": "dhruva", "phone": "9845011112", "alerts": {"vendor_lead": True}}):
+            self.assertEqual(self.add(**body).status_code, 422, body)
+        self.assertEqual(self.api("patch", f"/contacts/{d['id']}", json={"alerts": {"vendor_bulk": True}}).status_code, 422)
+        self.assertEqual(self.api("patch", f"/contacts/{d['id']}", json={"vendor_id": 9999}).status_code, 422)
+        # A KOC contact with a vendor toggle on, moved to Dhruva: the vendor toggles go off
+        k = self.add(name="Mover", phone="9845022222", alerts={"vendor_lead": True}).json()
+        moved = self.api("patch", f"/contacts/{k['id']}", json={"owner": "dhruva"}).json()
+        self.assertEqual((moved["owner"], moved["alerts"]["vendor_lead"]), ("dhruva", False))
+        self.assertEqual(self.api("patch", f"/contacts/{k['id']}", json={"owner": "dhruva"}).status_code, 200)  # no change
+        to_vendor = self.api("patch", f"/contacts/{k['id']}", json={"owner": "vendor", "vendor_id": self.vendor_ids["rj"]})
+        self.assertEqual((to_vendor.json()["owner"], to_vendor.json()["vendor_name"]), ("vendor", "RJ"))
+        back = self.api("patch", f"/contacts/{k['id']}", json={"owner": "dhruva"}).json()   # vendor_id cleared
+        self.assertEqual((back["owner"], back["vendor_id"]), ("dhruva", None))
+        rows = [r for r in self.log() if r.number_id == k["id"]]
+        self.assertEqual([(r.action, r.before and r.before["owner"], r.after["owner"]) for r in rows],
+                         [("added", None, "koc"), ("edited", "koc", "dhruva"), ("edited", "dhruva", "vendor"),
+                          ("edited", "vendor", "dhruva")])
+        self.assertEqual((rows[1].before["alerts"]["vendor_lead"], rows[1].after["alerts"]["vendor_lead"]), (True, False))
+        self.add(name="Phodeo owner", phone="9845033333", vendor_id=self.vendor_ids["phodeo"])
+        self.api("patch", f"/contacts/{d['id']}", json={"is_active": False})
+        # Filters and order: KOC, Dhruva, vendors
+        self.assertEqual(self.names(), ["Same number, KOC", "Dhruva desk", "Mover", "Phodeo owner"])
+        self.assertEqual(self.names(owner="dhruva"), ["Dhruva desk", "Mover"])
+        self.assertEqual(self.names(owner="koc"), ["Same number, KOC"])
+        self.assertEqual(self.names(koc=True), ["Same number, KOC"])                              # KOC only now
+        self.assertEqual(self.names(owner="vendor"), ["Phodeo owner"])
+        self.assertEqual(self.names(owner="dhruva", active=True), ["Mover"])
+        status_ = self.api("get", "/status").json()
+        self.assertEqual((status_["active_koc_contacts"], status_["active_dhruva_contacts"],
+                          status_["active_vendor_contacts"], status_["dhruva_paused"]), (1, 1, 1, False))
+        self.assertEqual(self.api("get", "/dhruva", who="viewer").json(),
+                         {"paused": False, "contacts": 2, "active_contacts": 1})
+
+    def test_pause_is_logged_once_per_change_and_admins_only(self):
+        self.assertEqual(self.api("put", "/dhruva/paused", who="viewer", json={"paused": True}).status_code, 403)
+        self.assertEqual(self.api("get", "/dhruva", who="phodeo").status_code, 403)
+        self.api("put", "/dhruva/paused", json={"paused": True})
+        self.api("put", "/dhruva/paused", json={"paused": True})                    # no change: not logged
+        self.assertEqual(self.api("get", "/status").json()["dhruva_paused"], True)
+        self.api("put", "/dhruva/paused", json={"paused": False})
+        items = self.api("get", "/log", params={"kind": "dhruva_paused"}).json()["items"]
+        self.assertEqual([(i["action"], i["vendor_id"], i["before"], i["after"]) for i in items],
+                         [("unpaused", None, {"paused": True}, {"paused": False}),
+                          ("paused", None, {"paused": False}, {"paused": True})])
+
+    def test_test_sends(self):
+        d = self.add(owner="dhruva", name="Dhruva desk").json()
+        with mock.patch.object(whatsapp_alerts, "send_message", lambda db, m, **kw: m):
+            out = self.api("post", f"/contacts/{d['id']}/test", json={"template": "store_visit"})
+        self.assertEqual(out.status_code, 200, out.text)
+        self.assertEqual((out.json()["recipient_type"], out.json()["vendor_id"], out.json()["parameters"][0]),
+                         ("dhruva", None, "Dhruva"))
+        self.assertEqual(self.api("post", f"/contacts/{d['id']}/test", json={"template": "vendor_lead"}).status_code, 422)
+        self.assertEqual(self.api("post", "/templates/vendor_bulk/test", json={"contact_id": d["id"]}).status_code, 422)
+        self.assertEqual(self.api("get", "/messages", params={"recipient_type": "dhruva"}).json()["total"], 1)
+
+
 class AssignmentSplitTests(VendorAlertBase):
     """Leads assigned to a vendor, per contact: the leads of its branches; 1 -> per lead, several -> summary."""
 
@@ -279,6 +388,18 @@ class MigrationTests(VendorAlertBase):
             columns = {line.split()[0].strip("`") for line in body.splitlines() if line.strip()
                        and not line.strip().upper().startswith(("PRIMARY", "UNIQUE", "INDEX", "CONSTRAINT"))}
             self.assertEqual(columns, {c.name for c in SQLModel.metadata.tables[name].columns}, name)
+
+    def test_the_dhruva_owner_table_matches_the_model(self):
+        path = MIGRATION.with_name("2026-12-09_whatsapp_dhruva_owner.sql")
+        sql = "\n".join(re.sub(r"--.*$", "", line) for line in path.read_text(encoding="utf-8").splitlines())
+        create = next(st.strip() for st in sql.split(";")
+                      if st.strip().startswith("CREATE TABLE IF NOT EXISTS crm_whatsapp_owner_settings"))
+        body = create[create.index("(") + 1:create.rindex(")")]
+        columns = {line.split()[0] for line in body.splitlines() if line.strip()
+                   and not line.strip().upper().startswith("PRIMARY")}
+        self.assertEqual(columns, {c.name for c in SQLModel.metadata.tables["crm_whatsapp_owner_settings"].columns})
+        writes = [st.strip().split()[0].upper() for st in sql.split(";") if st.strip()]
+        self.assertEqual(set(writes) - {"SELECT", "SHOW"}, {"CREATE"})      # changes nothing existing
 
     def test_every_alert_goes_to_the_same_numbers_and_nothing_is_lost(self):
         with Session(self.engine) as s:

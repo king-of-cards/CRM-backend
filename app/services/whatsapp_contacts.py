@@ -5,16 +5,18 @@ on / off. seed_templates() (at startup) adds a missing row from .env: on when it
 vendor alerts also need VENDOR_ASSIGNMENT_ALERTS_ENABLED=true). After that the row is what counts; .env is
 only the fallback while a row is missing. WHATSAPP_ALERTS_ENABLED (.env) stays the master switch.
 
-Contacts (crm_whatsapp_contacts): KOC / admin contacts (no vendor) and vendor contacts. An alert goes to a
-contact only when
+Contacts (crm_whatsapp_contacts), by owner (owner_key): KOC ("koc"), Dhruva ("dhruva"; both without a
+vendor) and vendors ("vendor:<id>"). An alert goes to a contact only when
   - its template is on and has an id (usable()),
   - the contact is active and its toggle for that alert is on,
   - the lead's branch is one of the contact's branches, when the alert has a branch (store visits; spin
     leads assigned to a vendor) - "all branches" always matches, and an alert without a branch (upload
     summaries, sheet leads) goes to every branch list,
   - a vendor contact: the alert is about its vendor, and the vendor is not paused (crm_vendor_alert_settings;
-    pausing keeps the contacts' toggles, unpausing applies them again).
-Dhruva alerts (Dhruva -> KOC uploads and visits) are about no vendor: KOC contacts only.
+    pausing keeps the contacts' toggles, unpausing applies them again),
+  - a Dhruva contact: the alert is about Dhruva (Dhruva -> KOC upload summaries and store visits; never
+    the vendor alerts), and Dhruva is not paused (crm_whatsapp_owner_settings),
+  - KOC contacts: every alert, about any vendor and about Dhruva.
 """
 from dataclasses import dataclass
 
@@ -23,11 +25,13 @@ from sqlmodel import Session, select
 from app.core.config import settings
 from app.models.vendor import Vendor
 from app.models.whatsapp_alert import (
-    AlertType, RecipientType, VendorAlertSetting, WhatsAppContact, WhatsAppRecipient, WhatsAppTemplate,
-    VendorWhatsAppNumber,
+    AlertType, ContactOwner, RecipientType, VendorAlertSetting, VendorWhatsAppNumber, WhatsAppContact,
+    WhatsAppOwnerSetting, WhatsAppRecipient, WhatsAppTemplate,
 )
 
-KOC_OWNER = "koc"
+KOC_OWNER = ContactOwner.KOC
+DHRUVA_OWNER = ContactOwner.DHRUVA
+DHRUVA_NAME = "Dhruva"
 VENDOR_ALERTS = (AlertType.VENDOR_LEAD, AlertType.VENDOR_BULK)
 
 # The .env names each template falls back to
@@ -57,7 +61,9 @@ PARAMETERS = {
 DEFAULT_TOGGLES = {                         # a new contact, when none are sent
     KOC_OWNER: {AlertType.UPLOAD_SUMMARY: True, AlertType.STORE_VISIT: True, AlertType.VENDOR_LEAD: False,
                 AlertType.VENDOR_BULK: False},
-    "vendor": dict.fromkeys(AlertType.ALL, True),
+    DHRUVA_OWNER: {AlertType.UPLOAD_SUMMARY: True, AlertType.STORE_VISIT: True, AlertType.VENDOR_LEAD: False,
+                   AlertType.VENDOR_BULK: False},
+    ContactOwner.VENDOR: dict.fromkeys(AlertType.ALL, True),
 }
 
 
@@ -139,7 +145,7 @@ def assignment_alerts_on(db: Session) -> bool:
     return any(template(db, a).enabled for a in VENDOR_ALERTS)
 
 
-# ── Vendors paused ─────────────────────────────────────────────────────
+# ── Vendors and Dhruva paused ──────────────────────────────────────────
 def is_paused(db: Session, vendor_id: int | None) -> bool:
     if vendor_id is None:
         return False
@@ -147,13 +153,33 @@ def is_paused(db: Session, vendor_id: int | None) -> bool:
     return setting is not None and not setting.alerts_enabled
 
 
+def dhruva_paused(db: Session) -> bool:
+    setting = db.get(WhatsAppOwnerSetting, DHRUVA_OWNER)
+    return setting is not None and bool(setting.paused)
+
+
 def paused_vendors(db: Session) -> set[int]:
     return {s.vendor_id for s in db.exec(select(VendorAlertSetting).where(VendorAlertSetting.alerts_enabled == False))}  # noqa: E712
 
 
 # ── Contacts ───────────────────────────────────────────────────────────
-def owner_key(vendor_id: int | None) -> str:
-    return KOC_OWNER if vendor_id is None else f"vendor:{vendor_id}"
+def owner_key(vendor_id: int | None, owner: str | None = None) -> str:
+    """"koc", "dhruva" or "vendor:<id>". owner None: vendor when vendor_id is set, else koc."""
+    if vendor_id is not None:
+        return f"vendor:{vendor_id}"
+    return DHRUVA_OWNER if owner == DHRUVA_OWNER else KOC_OWNER
+
+
+def owner_of(contact: WhatsAppContact) -> str:
+    """koc, dhruva or vendor (ContactOwner)."""
+    if contact.vendor_id is not None:
+        return ContactOwner.VENDOR
+    return DHRUVA_OWNER if contact.owner_key == DHRUVA_OWNER else KOC_OWNER
+
+
+def allowed(contact: WhatsAppContact, alert_type: str) -> bool:
+    """A Dhruva contact never gets the vendor alerts (whatever its toggles say)."""
+    return not (owner_of(contact) == DHRUVA_OWNER and alert_type in VENDOR_ALERTS)
 
 
 def toggle(contact: WhatsAppContact, alert_type: str) -> bool:
@@ -172,7 +198,8 @@ def branch_ok(contact: WhatsAppContact, branch_id) -> bool:
 
 
 def recipient_type(contact: WhatsAppContact) -> str:
-    return RecipientType.ADMIN if contact.vendor_id is None else RecipientType.VENDOR
+    return {ContactOwner.VENDOR: RecipientType.VENDOR, DHRUVA_OWNER: RecipientType.DHRUVA}.get(
+        owner_of(contact), RecipientType.ADMIN)
 
 
 def _active(db: Session) -> list[WhatsAppContact]:
@@ -180,24 +207,32 @@ def _active(db: Session) -> list[WhatsAppContact]:
                         .order_by(WhatsAppContact.id)).all())                # oldest first, as before
 
 
-def for_vendor(db: Session, vendor_id: int | None) -> list[WhatsAppContact]:
-    """Active contacts an alert about this vendor (None: Dhruva / no vendor) may go to: the vendor's own
-    (unless it is paused) first, then the KOC contacts. Toggles and branches are not checked here."""
+def for_vendor(db: Session, vendor_id: int | None, *, dhruva: bool = False) -> list[WhatsAppContact]:
+    """Active contacts an alert may go to: about a vendor, the vendor's own (unless it is paused); about
+    Dhruva (dhruva=True), the Dhruva contacts (unless Dhruva is paused); then, always, the KOC contacts.
+    Toggles and branches are not checked here."""
     contacts = _active(db)
-    own = [c for c in contacts if vendor_id is not None and c.vendor_id == vendor_id and not is_paused(db, vendor_id)]
-    return own + [c for c in contacts if c.vendor_id is None]
+    if dhruva:
+        own = [] if dhruva_paused(db) else [c for c in contacts if owner_of(c) == DHRUVA_OWNER]
+    elif vendor_id is not None and not is_paused(db, vendor_id):
+        own = [c for c in contacts if c.vendor_id == vendor_id]
+    else:
+        own = []
+    return own + [c for c in contacts if owner_of(c) == KOC_OWNER]
 
 
-def recipients(db: Session, alert_type: str, vendor_id: int | None, branch_id=None) -> list[WhatsAppContact]:
-    """Who gets this alert about this vendor (None: Dhruva / no vendor), for a lead of this branch (None:
+def recipients(db: Session, alert_type: str, vendor_id: int | None, branch_id=None, *,
+               dhruva: bool = False) -> list[WhatsAppContact]:
+    """Who gets this alert about this vendor (dhruva=True: about Dhruva), for a lead of this branch (None:
     the alert has no branch). The template is not checked here (usable())."""
-    return [c for c in for_vendor(db, vendor_id) if toggle(c, alert_type) and branch_ok(c, branch_id)]
+    return [c for c in for_vendor(db, vendor_id, dhruva=dhruva)
+            if allowed(c, alert_type) and toggle(c, alert_type) and branch_ok(c, branch_id)]
 
 
 def contact_out(c: WhatsAppContact, vendor_names: dict[int, str] | None = None) -> dict:
     from app.services import whatsapp_alerts
 
-    return {"id": c.id, "name": c.name, "phone": c.phone_e164, "vendor_id": c.vendor_id,
+    return {"id": c.id, "name": c.name, "phone": c.phone_e164, "owner": owner_of(c), "vendor_id": c.vendor_id,
             "vendor_name": (vendor_names or {}).get(c.vendor_id) if c.vendor_id is not None else None,
             "all_branches": c.all_branches, "branch_ids": [] if c.all_branches else list(c.branch_ids or []),
             "is_active": c.is_active, "alerts": {a: toggle(c, a) for a in AlertType.ALL},
@@ -247,7 +282,10 @@ def send_test(db: Session, contact: WhatsAppContact, alert_type: str, actor_user
     t = template(db, alert_type)
     if not t.template_id:
         raise ValueError(f"The {alert_type} template has no KwikEngage template id")
-    owner = vendor_names(db).get(contact.vendor_id, "Test vendor") if contact.vendor_id else "Test vendor"
+    if owner_of(contact) == DHRUVA_OWNER:
+        owner = DHRUVA_NAME
+    else:
+        owner = vendor_names(db).get(contact.vendor_id, "Test vendor") if contact.vendor_id else "Test vendor"
     return whatsapp_alerts.send_now(db, contact, t.template_id, sample_parameters(alert_type, owner), actor_user_id,
                                     client=client, recipient_type=recipient_type(contact),
                                     vendor_id=contact.vendor_id, language=t.language)

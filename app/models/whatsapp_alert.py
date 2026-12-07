@@ -7,6 +7,7 @@ Not to be confused with app/models/whatsapp_lead.py (leads that come in from the
   crm_whatsapp_contacts          everyone who gets alerts: KOC / admin contacts (vendor_id null) and vendor
                                  contacts, with their branches and one toggle per alert type
                                  (app/services/whatsapp_contacts.py decides who gets what)
+  crm_whatsapp_owner_settings    Dhruva's "paused" flag (owner_key "dhruva"; no row = not paused)
   crm_vendor_alert_settings      a vendor's "paused" flag (alerts_enabled false = paused; no row = not
                                  paused): while paused, none of its contacts gets any alert; their toggles
                                  are kept and apply again when unpaused
@@ -55,9 +56,19 @@ class MessageKind:
 
 
 class RecipientType:
-    """crm_whatsapp_messages.recipient_type: admin = a KOC contact (no vendor), vendor = a vendor's contact."""
+    """crm_whatsapp_messages.recipient_type: admin = a KOC contact, vendor = a vendor's contact, dhruva = a
+    Dhruva contact (since 2026-12-09)."""
     ADMIN = "admin"
     VENDOR = "vendor"
+    DHRUVA = "dhruva"
+
+
+class ContactOwner:
+    """Whose a contact is (crm_whatsapp_contacts.owner_key: "koc", "dhruva" or "vendor:<id>")."""
+    KOC = "koc"             # every alert (with the toggles): about any vendor and about Dhruva
+    DHRUVA = "dhruva"       # Dhruva -> KOC upload summaries and store visits only; never vendor alerts
+    VENDOR = "vendor"       # only alerts about its own vendor
+    ALL = (KOC, DHRUVA, VENDOR)
 
 
 class AlertType:
@@ -205,12 +216,23 @@ class VendorAlertSetting(SQLModel, table=True):
     updated_at: datetime
 
 
+class WhatsAppOwnerSetting(SQLModel, table=True):
+    """A non-vendor owner's "paused" flag: today only "dhruva" (none of its contacts gets any alert; their
+    toggles are kept). No row = not paused. (Vendors: crm_vendor_alert_settings.)"""
+    __tablename__ = "crm_whatsapp_owner_settings"
+
+    owner_key: str = Field(primary_key=True, max_length=20)
+    paused: bool = Field(default=False)
+    updated_by: int | None = None
+    updated_at: datetime
+
+
 class WhatsAppChangeLog(SQLModel, table=True):
     """Every change to the admin numbers, the vendor numbers and the vendor switches, and every test send."""
     __tablename__ = "crm_whatsapp_change_log"
 
     id: int | None = Field(default=None, primary_key=True)
-    # contact | template | vendor_paused; before 2026-12-08: admin_number | vendor_number | vendor_alerts
+    # contact | template | vendor_paused | dhruva_paused; before 2026-12-08: admin_number | vendor_number | vendor_alerts
     kind: str = Field(max_length=20, index=True)
     number_id: int | None = Field(default=None, index=True)   # the contact id (old rows: the old lists' ids)
     vendor_id: int | None = Field(default=None, index=True)
@@ -319,12 +341,15 @@ class ContactCreate(SQLModel):
     model_config = ConfigDict(extra="forbid")
     name: str
     phone: str = Field(description="Any Indian format (9845012345, +91 98450 12345) or +<country code>...")
-    vendor_id: int | None = Field(default=None, description="null = a KOC / admin contact")
+    owner: Literal["koc", "dhruva", "vendor"] | None = Field(
+        default=None, description="Default: vendor when vendor_id is set, else koc. vendor needs vendor_id")
+    vendor_id: int | None = Field(default=None, description="The vendor of a vendor contact; null for koc / dhruva")
     all_branches: bool = True
     branch_ids: list[str] = Field(default_factory=list, description="When all_branches is false: Branches page ids")
     is_active: bool = True
-    alerts: AlertToggles | None = Field(default=None, description="Default: KOC contacts upload_summary + store_visit; "
-                                                                  "vendor contacts all four")
+    alerts: AlertToggles | None = Field(default=None, description="Default: KOC and Dhruva contacts upload_summary + "
+                                                                  "store_visit; vendor contacts all four. Dhruva "
+                                                                  "contacts can't have the vendor ones")
 
     @field_validator("name")
     @classmethod
@@ -336,6 +361,7 @@ class ContactUpdate(SQLModel):
     model_config = ConfigDict(extra="forbid")
     name: str | None = None
     phone: str | None = None
+    owner: Literal["koc", "dhruva", "vendor"] | None = None
     vendor_id: int | None = None
     all_branches: bool | None = None
     branch_ids: list[str] | None = None
@@ -363,6 +389,11 @@ class ContactTestBody(SQLModel):
 class TemplateTestBody(SQLModel):
     model_config = ConfigDict(extra="forbid")
     contact_id: int
+
+
+class OwnerPause(SQLModel):
+    model_config = ConfigDict(extra="forbid")
+    paused: bool
 
 
 class VendorPause(SQLModel):
