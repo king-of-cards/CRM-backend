@@ -8,8 +8,16 @@ checked, changed or logged. Phones are compared by their last 10 digits. KOC "ha
   whatsapp         an International (WhatsApp) lead (crm_whatsapp_leads)
   wedding          a wedding lead (crm_wedding_leads)
   wedding_planner  a wedding plan (crm_wedding_plans)
+  dhruva           a Dhruva -> KOC lead (any of its phones; crm_dhruva_phones), archived too
+  vendor_to_koc    a Vendor -> KOC lead of any vendor, the uploading vendor's own too
 Sheet rows removed from their sheet and archived leads count. When the phone is in several places,
-the first of that order is the one recorded (MATCH_SOURCES), with its earliest date.
+the one recorded is where it was first seen (the earliest date); on a tie, or with no date, the order
+of MATCH_SOURCES (kwik, spin, whatsapp, wedding, wedding_planner, dhruva, vendor_to_koc).
+
+Duplicates (not this check): only a row repeated earlier in the same file (same phone; a Dhruva lead
+without a phone: the same name and first event date). A Dhruva lead without a phone has no phone to
+check: one with the same name and first event date as a saved Dhruva lead without a phone is already
+present (source dhruva, phone "": no_phone_matches()).
 
 Kwik: the contacts last copied by the background sync (kwik_sync, every KWIK_SYNC_MINUTES); the
 check never reads the sheet itself. Fail-open: if the workflow database can't be read, the check goes on
@@ -30,9 +38,11 @@ from sqlmodel import Session, col, select
 
 from app.core.config import settings
 from app.models.crm_spin_lead import CrmSpinLead
+from app.models.dhruva import DhruvaLead, DhruvaPhone
 from app.models.kwik_contact import KwikContact
 from app.models.lead_origin import CRM_KEY_PREFIX
 from app.models.upload_already_known import FLOW_DHRUVA, FLOW_VTK, MATCH_SOURCES, UploadAlreadyKnown
+from app.models.vendor_to_koc import VendorToKocLead
 from app.models.wedding_lead import WeddingLead
 from app.models.wedding_plan import WeddingPlan
 from app.models.whatsapp_lead import WhatsAppLead
@@ -56,7 +66,8 @@ class Match:
     phone: str = ""                # the matched number (last 10 digits)
 
     def sort_key(self) -> tuple:
-        return RANK[self.source], self.first_seen_at or NEVER
+        """Earliest first; on a tie (or no date) the MATCH_SOURCES order."""
+        return self.first_seen_at or NEVER, RANK[self.source]
 
 
 def _utc(value: datetime | None) -> datetime | None:
@@ -115,6 +126,47 @@ def _workflow(tails: list[str]) -> list[Match]:
             for tail, hits in found.items() for h in hits]
 
 
+def _dhruva(db: Session, tails: list[str]) -> list[Match]:
+    """Dhruva -> KOC leads with one of these phones (archived too); first seen: sent to KOC."""
+    out = []
+    for chunk in _chunks(tails):
+        for phone, lead_id, sent_at, created_at in db.exec(
+                select(DhruvaPhone.phone, DhruvaLead.id, DhruvaLead.sent_at, DhruvaLead.created_at)
+                .join(DhruvaLead, DhruvaLead.id == DhruvaPhone.lead_id).where(col(DhruvaPhone.phone).in_(chunk))):
+            out.append(Match("dhruva", str(lead_id), _utc(sent_at or created_at), None, phone))
+    return out
+
+
+def _vendor_to_koc(db: Session, tails: list[str]) -> list[Match]:
+    """Vendor -> KOC leads of any vendor with one of these phones; first seen: added."""
+    out = []
+    for chunk in _chunks(tails):
+        for lead_id, phone, created_at in db.exec(
+                select(VendorToKocLead.id, VendorToKocLead.phone, VendorToKocLead.created_at)
+                .where(col(VendorToKocLead.phone).in_(chunk))):
+            out.append(Match("vendor_to_koc", str(lead_id), _utc(created_at), None, phone))
+    return out
+
+
+def no_phone_matches(db: Session, keys: Iterable[tuple[str, Any]]) -> dict[tuple[str, Any], Match]:
+    """Dhruva leads without a phone: {(normalised name, first event date): the Match} for the saved
+    Dhruva leads without a phone with that name and first event date (the earliest one sent)."""
+    from app.crud import dhruva as dhruva_crud
+
+    wanted = {k for k in keys if k[0]}
+    names = sorted({name for name, _ in wanted})
+    out: dict[tuple[str, Any], Match] = {}
+    for chunk in _chunks(names):
+        for row in db.exec(select(DhruvaLead).where(col(DhruvaLead.id).not_in(select(DhruvaPhone.lead_id)),
+                                                    func.lower(func.trim(DhruvaLead.name)).in_(chunk))):
+            key = (dhruva_crud._norm_name(row.name), row.event_date)
+            if key in wanted:
+                m = Match("dhruva", str(row.id), _utc(row.sent_at or row.created_at), None, "")
+                if key not in out or m.sort_key() < out[key].sort_key():
+                    out[key] = m
+    return out
+
+
 def check(db: Session, phones: Iterable[Any]) -> dict[str, Match]:
     """{last 10 digits: the Match recorded} for the phones KOC already has. Reads crm_kwik_contacts as
     it is (the background sync keeps it up to date; uploads never wait for the sheet)."""
@@ -128,7 +180,8 @@ def check(db: Session, phones: Iterable[Any]) -> dict[str, Match]:
                + _table(db, "wedding", WeddingLead, WeddingLead.sheet_key, WeddingLead.submitted_at,
                         WeddingLead.first_seen_at, tails=tails)
                + _table(db, "wedding_planner", WeddingPlan, WeddingPlan.plan_id, WeddingPlan.first_seen_at,
-                        tails=tails))
+                        tails=tails)
+               + _dhruva(db, tails) + _vendor_to_koc(db, tails))
     best: dict[str, Match] = {}
     for m in matches:
         if m.phone in tails and (m.phone not in best or m.sort_key() < best[m.phone].sort_key()):
@@ -197,7 +250,22 @@ def _iso(value: datetime | None) -> str | None:
     return _utc(value).isoformat() if value else None
 
 
-def _item(row: UploadAlreadyKnown, vendors: dict[int, str], users: dict[int, str]) -> dict:
+def _matched_vendors(db: Session, rows) -> dict[str, int]:
+    """{Vendor -> KOC lead id: its vendor} for the rows matched in vendor_to_koc (worked out when reading:
+    a Vendor -> KOC lead's vendor never changes)."""
+    ids = sorted({int(r.matched_ref) for r in rows if r.matched_source == "vendor_to_koc"
+                  and (r.matched_ref or "").isdigit()})
+    out: dict[str, int] = {}
+    for chunk in _chunks(ids):
+        for lead_id, vendor_id in db.exec(select(VendorToKocLead.id, VendorToKocLead.vendor_id)
+                                          .where(col(VendorToKocLead.id).in_(chunk))):
+            out[str(lead_id)] = vendor_id
+    return out
+
+
+def _item(row: UploadAlreadyKnown, vendors: dict[int, str], users: dict[int, str],
+          matched: dict[str, int] | None = None) -> dict:
+    matched_vendor_id = (matched or {}).get(row.matched_ref) if row.matched_source == "vendor_to_koc" else None
     return {
         "id": row.id, "uploaded_at": _iso(row.uploaded_at), "uploaded_by": row.uploaded_by,
         "uploaded_by_name": users.get(row.uploaded_by, "Deleted user"), "flow": row.flow,
@@ -205,6 +273,8 @@ def _item(row: UploadAlreadyKnown, vendors: dict[int, str], users: dict[int, str
         "vendor_name": "Dhruva" if row.flow == FLOW_DHRUVA else vendors.get(row.vendor_id),
         "entry": row.entry, "name": row.name, "phone": row.phone, "raw_values": row.raw_values or {},
         "matched_source": row.matched_source, "matched_ref": row.matched_ref,
+        "matched_vendor_id": matched_vendor_id,
+        "matched_vendor_name": vendors.get(matched_vendor_id) if matched_vendor_id is not None else None,
         "koc_first_seen_at": _iso(row.koc_first_seen_at), "campaign": row.campaign,
     }
 
@@ -222,13 +292,16 @@ def list_rows(db: Session, f: Filters, page: int, page_size: int) -> dict:
     total = count(db, f)
     rows = db.exec(_query(f).offset((page - 1) * page_size).limit(page_size)).all()
     vendors, users = _names(db)
-    return {"items": [_item(r, vendors, users) for r in rows], "total": total, "page": page,
+    matched = _matched_vendors(db, rows)
+    return {"items": [_item(r, vendors, users, matched) for r in rows], "total": total, "page": page,
             "page_size": page_size}
 
 
 def export_items(db: Session, f: Filters) -> list[dict]:
     vendors, users = _names(db)
-    return [_item(r, vendors, users) for r in db.exec(_query(f))]
+    rows = db.exec(_query(f)).all()
+    matched = _matched_vendors(db, rows)
+    return [_item(r, vendors, users, matched) for r in rows]
 
 
 def checked_from_utc() -> datetime:
@@ -281,8 +354,7 @@ def _block(new_saved: int, by_source: dict[str, int]) -> dict:
 def stats(db: Session, f: Filters) -> dict:
     """KPIs: uploaded rows (= new saved + already known), new saved, already known (total, by source,
     % of uploaded rows); the same per vendor, Dhruva as its own row; kwik_sync (kwik_sync.status).
-    Duplicates of a flow's own leads are neither (they were skipped before the check). matched_source
-    filters don't apply."""
+    Rows repeated in the same file (duplicates) are neither. matched_source filters don't apply."""
     f = Filters(f.uploaded_from, f.uploaded_to, f.flow, f.vendor_ids, None)
     known: dict[tuple[str, int | None], dict[str, int]] = {}
     for flow, vendor_id, source, n in db.exec(

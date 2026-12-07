@@ -119,14 +119,14 @@ class DhruvaListTest(DhruvaTestBase, unittest.TestCase):
         self.assertEqual(asha["Follow-up date"].date() if isinstance(asha["Follow-up date"], datetime)
                          else asha["Follow-up date"], date(2026, 11, 20))
         self.assertIsNotNone(asha["Sent at"])
-        # The export uploads back (xlsx and csv): every row a duplicate; the extra columns are ignored
+        # The export uploads back (xlsx and csv): every row already present; the extra columns are ignored
         body = self.preview(content=resp.content, filename="export.xlsx").json()
-        self.assertEqual((body["counts"]["duplicates"], body["counts"]["valid"], body["counts"]["needs_fixing"]),
-                         (6, 0, 0))
+        self.assertEqual((body["counts"]["already_with_koc"], body["counts"]["duplicates"], body["counts"]["valid"],
+                          body["counts"]["needs_fixing"]), (6, 0, 0, 0))
         self.assertEqual(body["ignored_columns"], ["Sent at", "Added by", "Updated by", "Updated at", "Hot"])
         csv_resp = self.call("dhruva", "GET", "/leads/export", params={"format": "csv"})
         body = self.preview(content=csv_resp.content, filename="export.csv").json()
-        self.assertEqual((body["counts"]["total"], body["counts"]["duplicates"]), (6, 6))
+        self.assertEqual((body["counts"]["total"], body["counts"]["already_with_koc"]), (6, 6))
 
     def test_filter_options(self):
         o = self.call("dhruva", "GET", "/leads/filter-options").json()

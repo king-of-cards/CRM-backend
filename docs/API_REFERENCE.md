@@ -1314,8 +1314,8 @@ paths, shapes and rules. Base path: `/api/v1/vendor-to-koc`.
 | `phone` | **Required.** A 10-digit Indian mobile number starting with 6–9. `+91`, a 12-digit `91…`, a leading `0`, spaces, dashes and a leading `'` (the CSV export's formula guard) are removed. Stored as the 10 digits |
 | `name`, `city` | Optional, at most 100 characters |
 | `date` (the lead's own date) | Optional. Files: a real date, or text `DD-MM-YYYY` (day first) or `13 Dec 2026` / `13 December 2026` (the export's format). JSON: `YYYY-MM-DD` |
-| Duplicates | The same vendor's lead with the same phone and no conflicting name, date or city (any case and spacing; N/A-like = empty; a field empty on either side is ignored). The same phone with another filled name, date or city is a new lead. Duplicates are skipped in bulk and answer 409 for a single add. Only the phone is required; N/A-like name, date or city are empty. (Database: `migrations/2026-11-22_vtk_drop_vendor_phone_unique.sql` replaces the unique (vendor_id, phone) index.) |
-| Exported files | An export (CSV or Excel) uploads back unchanged: Name, Date, Phone and City are read, the other columns ignored, and its rows show as duplicates when that vendor's login uploads it (an admin's export too) |
+| Duplicates | Since 2026-12-08 **only a row repeating an earlier valid row of the same file** (same phone), skipped in the bulk save. A phone already saved anywhere (this vendor's own leads, another vendor's, Dhruva → KOC, the KOC sources) is **already present** instead ([§21](#21-already-with-koc-upload-check)): not saved, also when its name, date or city differ, and a single add answers 409 `already_with_koc`. Only the phone is required; N/A-like name, date or city are empty. |
+| Exported files | An export (CSV or Excel) uploads back unchanged: Name, Date, Phone and City are read, the other columns ignored, and its rows show as already present (`already_with_koc`) for any vendor's login |
 | Template example row | The template's example row, uploaded unchanged, is an error (`"This is the example row from the template; delete it"`) |
 | `update_status` | `null` (pending), `converted`, `not_converted`, `purchased_elsewhere`, `purchased_with_us`, `will_call_back`, `did_not_pick_call`, `interested`, `not_interested` |
 | `source` | `bulk_upload` or `manual` |
@@ -1324,9 +1324,9 @@ paths, shapes and rules. Base path: `/api/v1/vendor-to-koc`.
 
 | Method and path | Who | What |
 |---|---|---|
-| `POST /upload/preview` | vendor | `multipart/form-data`: `file` (`.xlsx` / `.csv`, at most 5 MB and 5,000 rows), `sheet_name` (`.xlsx`, default the first sheet). Checked against the login's vendor (a `vendor_id` sent is ignored). Saves nothing. Returns `{rows: [{row, name, date, phone, city, errors, duplicate, already_with_koc}], valid_count, invalid_count, duplicate_count, already_with_koc_count}` (`already_with_koc`: valid, not a duplicate, and KOC already has the phone: it won't be saved; see [§21](#21-already-with-koc-upload-check)). File too large: 413 |
-| `POST /leads/bulk` | vendor | `{leads: [{name, date, phone, city}]}` (at most 5,000). Validates each lead again, saves the valid ones, skips duplicates and leads already with KOC. Returns `{added, duplicates_skipped, already_with_koc, failed, errors: [{index, field, message}]}` |
-| `POST /leads` | vendor | One lead: `{name, date, phone, city}`. 201 with the lead; 409 duplicate; 409 `{"detail": {"code": "already_with_koc", "message": …}}` when KOC already has the phone (not saved); 422 field errors |
+| `POST /upload/preview` | vendor | `multipart/form-data`: `file` (`.xlsx` / `.csv`, at most 5 MB and 5,000 rows), `sheet_name` (`.xlsx`, default the first sheet). The vendor comes from the login (a `vendor_id` sent is ignored). Saves nothing. Returns `{rows: [{row, name, date, phone, city, errors, duplicate, already_with_koc}], valid_count, invalid_count, duplicate_count, already_with_koc_count}` (`duplicate`: the phone of an earlier valid row of this file; `already_with_koc`: valid, not a duplicate, and the phone is already saved anywhere: it won't be saved; see [§21](#21-already-with-koc-upload-check)). File too large: 413 |
+| `POST /leads/bulk` | vendor | `{leads: [{name, date, phone, city}]}` (at most 5,000). Validates each lead again, saves the valid ones, skips duplicates (an earlier lead of this list with the same phone) and leads already with KOC. Returns `{added, duplicates_skipped, already_with_koc, failed, errors: [{index, field, message}]}` |
+| `POST /leads` | vendor | One lead: `{name, date, phone, city}`. 201 with the lead; 409 `{"detail": {"code": "already_with_koc", "message": …}}` when the phone is already saved anywhere, this vendor's own leads included (not saved, recorded, WhatsApp upload summary sent); 422 field errors |
 | `GET /leads` | all | The list with [the filters below](#filters-list-stats-and-export), `page`, `page_size` (10, 25, 50 or 100, default 10; others: 422). Returns `{items (each with sl_no), total, page, page_size, pages}` |
 | `GET /leads/stats` | all | Header numbers over the same filtered leads: `{total, by_source, by_status (incl. pending), follow_ups_due, kpis}` ([KPIs](#kpis-the-same-everywhere-adding-up-to-total)); admins also `by_vendor` |
 | `GET /leads/export` | all | The same filtered leads as a file (`format=xlsx` (default) or `csv`), see [Export](#export-1) |
@@ -1531,11 +1531,17 @@ N/A-like values (`N/A`, `-`, `nil`, `.` …) are empty everywhere. Lead fields: 
 fields: WhatsApp status … follow-up date (admins only); a KOC field changed records
 `status_updated_by` / `status_updated_at`.
 
-**Duplicates** (archived leads count; also an earlier row of the same file or request, `in_file`):
-**any same phone number** (last 10 digits; any of the new lead's numbers against any of a saved
-lead's), whatever the other fields; a lead **without a phone**: the same name (any case / spacing) and the same **first event
-date** (or both none) as a lead without a phone. `allow_duplicate: true` saves anyway (single add
-and edit).
+**Uploads and single adds** (since 2026-12-08): a **duplicate** is only a lead repeating an earlier
+row of the same file or request (`in_file`): **any same phone number** (last 10 digits), or, without a
+phone, the same name (any case / spacing) and **first event date** (or both none). A saved lead is
+never a duplicate: a phone saved anywhere (any Dhruva lead, archived too; any vendor's Vendor → KOC
+lead; the KOC sources) makes the lead **already present** ([§21](#21-already-with-koc-upload-check));
+a lead without a phone is already present when a saved Dhruva lead without a phone has the same name
+and first event date. Single add: `allow_duplicate` is accepted and changes nothing.
+
+**Edits** (`PATCH`): changed phones, name or event dates are checked against the other saved Dhruva
+leads as before (any same phone; without a phone, the same name and first event date; archived too);
+409 unless `allow_duplicate: true`.
 
 ### Lead object
 
@@ -1564,8 +1570,8 @@ the lead (`activity`) and paged at `GET /leads/{id}/activity`.
 |---|---|---|
 | `GET /leads/template` | admin, view only, Dhruva | `format=xlsx` (default) or `csv`. Dhruva logins: only the 5 lead columns (Name, Phone numbers, Event date, Event type, Venue) and their example, and no Update / amounts lines on the Instructions sheet. Admins and view only: sheet **Leads** with exactly the 15 headings (Name, Phone numbers, Event date, Event type, Venue, WhatsApp status, Response, Message sent, Follow-up notes, Comments, Needs Dhruva intervention, Update, Quoted amount, Conversion amount, Follow-up date), **every column formatted as Text**, and one example row (uploaded unchanged it's an error: "This is the example row from the template; delete it"); an Instructions sheet |
 | `POST /upload/preview` | admin, Dhruva | `multipart/form-data`: `file` (`.xlsx` / `.csv`, ≤ 5 MB, ≤ 5,000 rows), `sheet_name` (`.xlsx`; default the sheet **Leads**, else the first). Saves nothing. Dhruva logins: the same checks, duplicates and counts; the KOC columns are not read (see below). See below |
-| `POST /leads/bulk` | admin, Dhruva | `{leads: [{name, phones, event_dates, …}]}` (≤ 5,000; the preview rows' `values`, edited). Checks every lead again, saves the valid ones (`source: bulk_upload`, `sent_at` = now, `created_by` = the login; activity by the login), skips duplicates and leads already with KOC. Returns `{added, duplicates_skipped, already_with_koc, failed, errors: [{index, field, message}], ids}`. Dhruva logins: **403** `Only admins can set …` (nothing saved) when any lead sets a KOC field (empty, `null` and Needs intervention No / `false` don't count); only the lead fields are read |
-| `POST /leads` | admin, Dhruva | One lead (the fields above plus `allow_duplicate`; KOC fields: admins only, Dhruva logins 403). `sent_at` = now. 201 with the lead; 422 `[{field, message}]`; 409 `{message, duplicate}`; 409 `{"code": "already_with_koc", "message"}` when KOC already has one of its phones (`allow_duplicate` doesn't change that; not saved) |
+| `POST /leads/bulk` | admin, Dhruva | `{leads: [{name, phones, event_dates, …}]}` (≤ 5,000; the preview rows' `values`, edited). Checks every lead again, saves the valid ones (`source: bulk_upload`, `sent_at` = now, `created_by` = the login; activity by the login), skips duplicates (in-file repeats) and leads already with KOC. Returns `{added, duplicates_skipped, already_with_koc, failed, errors: [{index, field, message}], ids}`. Dhruva logins: **403** `Only admins can set …` (nothing saved) when any lead sets a KOC field (empty, `null` and Needs intervention No / `false` don't count); only the lead fields are read |
+| `POST /leads` | admin, Dhruva | One lead (the fields above plus `allow_duplicate`; KOC fields: admins only, Dhruva logins 403). `sent_at` = now. 201 with the lead; 422 `[{field, message}]`; 409 `{"code": "already_with_koc", "message"}` when one of its phones is already saved anywhere (without a phone: a Dhruva lead with the same name and first event date): not saved, recorded, WhatsApp upload summary sent (`allow_duplicate` changes nothing) |
 | `GET /leads/{id}` | admin, view only, Dhruva | One lead (archived too) with `activity`. 404 if unknown |
 | `PATCH /leads/{id}` | admin, Dhruva | Only the fields sent change; `null` clears one (not `name`). `phones` and `event_dates`: the full new list (add or remove numbers / dates by sending it). Lead fields: both (changed phones, name or dates are checked for duplicates; 409 unless `allow_duplicate`). KOC fields: admins only (`403 "Only admins can change …"`, nothing saved). `sent_at` / unknown fields: 422. Returns the lead with `activity` |
 | `POST /leads/{id}/archive`, `/unarchive` | admin | Archived leads leave the list, stats, export and dashboard but still count as duplicates |
@@ -1603,9 +1609,10 @@ the lead (`activity`) and paged at `GET /leads/{id}/activity`.
   `values` has the 5 lead fields only. Everything else (statuses, duplicates, errors, counts) as for admins.
 - **Rows:** empty rows are skipped; `row` is the Excel row number. `status`: `ok` (will be saved),
   `error` (edit `values`, which keep what was written for the wrong fields, and send them to the
-  bulk save), `duplicate` (`in_file` with `duplicate_of_row`, or `existing` with `lead_id`),
-  `already_with_koc` (valid and not a duplicate, but KOC already has one of its phones: it won't be
-  saved; where KOC has it is not said; see [§21](#21-already-with-koc-upload-check)).
+  bulk save), `duplicate` (`in_file` with `duplicate_of_row`: it repeats an earlier row of this file;
+  `counts.duplicates_by_reason.existing` is always 0 since 2026-12-08), `already_with_koc` (valid and
+  not a duplicate, but already saved anywhere: it won't be saved; where is not said; see
+  [§21](#21-already-with-koc-upload-check)).
 - **Errors:** 400 for an unreadable file, a missing sheet or no Name column; 413 above 5 MB.
 
 ### List, stats, export, filter options
@@ -1643,7 +1650,7 @@ left out. Admins, view-only and Dhruva logins: all leads; vendor logins: 403.
 **Export columns** (the same for admins and Dhruva logins): Sl. No, then the 15 template headings
 (Phone numbers as `9845012345, 9845012346`, Event date as `2026-12-04, 2026-12-05`, Needs Dhruva intervention Yes / No, Update as its label),
 then Sent at, Added by, Updated by, Updated at (IST), Hot. An export uploads back: every row is
-then a duplicate, and the extra columns are ignored.
+then already present (`already_with_koc`), and the extra columns are ignored.
 
 ### Removing the current leads (one time)
 
@@ -2333,12 +2340,12 @@ template `vendor_already_present_leads`, message kind `upload_summary`), after e
 | | Value |
 |---|---|
 | {{1}} | The vendor's name, or `Dhruva` |
-| {{2}} | Leads shared: every row sent in the upload (invalid and duplicate rows included); 1 for a single add |
-| {{3}} | Already with KOC (not saved, [section 21](#21-already-with-koc-upload-check)) |
+| {{2}} | Leads shared: every row sent in the upload (invalid rows and in-file duplicates included); 1 for a single add |
+| {{3}} | Already present (not saved, [section 21](#21-already-with-koc-upload-check)): the phone is saved anywhere, the flow's own leads included |
 | {{4}} | Uploaded to the CRM (saved) |
 
 Sent even when nothing was saved. A single add sends it when the lead was saved (`1, 0, 1`) or is already
-with KOC (`1, 1, 0`); a 409 duplicate or a 422 sends nothing. Who: Vendor → KOC → the vendor's contacts +
+present (`1, 1, 0`, also a re-add of the flow's own lead); a 422 sends nothing. Who: Vendor → KOC → the vendor's contacts +
 the KOC contacts; Dhruva → KOC (whoever adds it) → the Dhruva contacts (unless Dhruva is paused) + the KOC contacts. No branch: every contact with the
 toggle on gets it, whatever its branches.
 
@@ -2415,9 +2422,15 @@ the migration gives them `recipient_type` `admin` and no `lead_key`.
 
 ## 21. Already with KOC (upload check)
 
-A **new** Vendor → KOC or Dhruva → KOC lead whose phone KOC already has is **not saved**. The check runs
-on the upload preview, the bulk save and the single add of both flows (Dhruva: admins' uploads too).
-Leads saved before are never checked, changed, flagged or recorded. Code: `app/services/already_with_koc.py`.
+A **new** Vendor → KOC or Dhruva → KOC lead whose phone is already anywhere in the database is **not
+saved** ("already present"). The check runs on the upload preview, the bulk save and the single add of
+both flows (Dhruva: admins' uploads too). Leads saved before are never checked, changed, flagged or
+recorded. Code: `app/services/already_with_koc.py`.
+
+**Duplicates vs already present** (since 2026-12-08): a **duplicate** is only a row repeating an earlier
+row of the **same file** (same phone; a Dhruva lead without a phone: the same name and first event
+date): skipped, not recorded. Everything saved before, the flow's own leads included (a re-upload, the
+same vendor's lead with another name or city), is **already present**: recorded and counted below.
 
 **Matching:** the last 10 digits of the phone (Dhruva: any of the lead's phone numbers). KOC "has" a phone when it is in:
 
@@ -2428,17 +2441,21 @@ Leads saved before are never checked, changed, flagged or recorded. Code: `app/s
 | `whatsapp` | International (WhatsApp) leads | sheet key | submitted at (else first seen) |
 | `wedding` | wedding leads | sheet key | submitted at (else first seen) |
 | `wedding_planner` | wedding plans | Plan ID | first seen |
+| `dhruva` | Dhruva → KOC leads (any of a lead's phones), **archived too**. A Dhruva lead without a phone: a saved Dhruva lead without a phone with the same name and first event date (recorded with `phone` `""`) | Dhruva lead id | sent to KOC |
+| `vendor_to_koc` | Vendor → KOC leads of **any vendor**, the uploading vendor's own too | Vendor → KOC lead id (admins see its vendor: `matched_vendor_id` / `matched_vendor_name`) | added |
 
-Rows removed from their sheet and archived leads count. Several matches: the first source in the table's
-order is recorded, with its earliest date. **Order of checks:** field errors, then duplicates of the
-flow's own leads (unchanged rules, never recorded), then already with KOC.
+Rows removed from their sheet and archived leads count. Several matches: the source recorded is
+**where the phone was first seen** (the earliest "KOC first seen"); on a tie, or without a date, the
+table's order (kwik, spin, whatsapp, wedding, wedding_planner, dhruva, vendor_to_koc). **Order of
+checks:** field errors, then duplicates (in-file repeats, never recorded), then already present.
 
 **Kwik data:** the check reads `crm_kwik_contacts` as the background sync left it; uploads never read the
 sheet or wait for a sync (see `kwik_sync` in `GET /stats` for how fresh it is).
 **Fail-open:** if the workflow database can't be read, the check goes on without it (a warning is
 logged) and the lead is saved when nothing else matches.
 
-**What uploaders see:** never where the phone was found. Preview: Vendor → KOC rows get
+**What uploaders see:** never where the phone was found (also not that it is their own or another
+vendor's lead). Preview: Vendor → KOC rows get
 `already_with_koc: true` and `already_with_koc_count`; Dhruva rows get `status: "already_with_koc"` and
 `counts.already_with_koc`. Bulk save: `already_with_koc` (a count) next to `added`. Single add:
 `409 {"detail": {"code": "already_with_koc", "message": "This lead is already with KOC, so it was not added."}}`.
@@ -2446,8 +2463,9 @@ logged) and the lead is saved when nothing else matches.
 **Record:** every refused lead of a bulk save or single add (not the preview) is stored in
 `crm_upload_already_known`: `uploaded_by` (user id), `flow` (`vendor_to_koc` / `dhruva`), `vendor_id`
 (the uploading vendor; `NULL` for Dhruva), `entry` (`bulk` / `manual`), `uploaded_at`, `name`, `phone`
-(the matched 10 digits), `raw_values` (the lead as sent), `matched_source`, `matched_ref`,
-`koc_first_seen_at`, `campaign` (Kwik only).
+(the matched 10 digits; `""` for a Dhruva lead without a phone), `raw_values` (the lead as sent),
+`matched_source`, `matched_ref`, `koc_first_seen_at`, `campaign` (Kwik only). The matched vendor of a
+`vendor_to_koc` match is worked out when reading (from the matched lead; no column, no migration).
 
 ### Kwik Engage contacts sync
 
@@ -2476,8 +2494,8 @@ Admins and view-only logins; vendor and Dhruva logins: 403.
 
 | Method and path | What |
 |---|---|
-| `GET /uploads` | The refused leads, newest first. Filters: `date_from`, `date_to` (upload day, India time), `flow` (`vendor_to_koc` / `dhruva`), `vendor_id` (repeatable), `matched_source` (repeatable), `page`, `page_size` (10, 25, 50, 100; default 25). Returns `{items: [{id, uploaded_at, uploaded_by, uploaded_by_name, flow, vendor_id, vendor_name ("Dhruva" for the Dhruva flow), entry, name, phone, raw_values, matched_source, matched_ref, koc_first_seen_at, campaign}], total, page, page_size}` |
-| `GET /uploads/export` | The same rows and filters, no paging: `format=xlsx` (default) or `csv`. Columns: Sl. No, Uploaded at, Uploaded by, Flow, Vendor, Entry, Name, Phone, Matched source, Matched ref, KOC first seen, Campaign, Uploaded values. Times in India time. Over 50,000 rows: 400 |
+| `GET /uploads` | The refused leads, newest first. Filters: `date_from`, `date_to` (upload day, India time), `flow` (`vendor_to_koc` / `dhruva`), `vendor_id` (repeatable), `matched_source` (repeatable: `kwik`, `spin`, `whatsapp`, `wedding`, `wedding_planner`, `dhruva`, `vendor_to_koc`), `page`, `page_size` (10, 25, 50, 100; default 25). Returns `{items: [{id, uploaded_at, uploaded_by, uploaded_by_name, flow, vendor_id, vendor_name ("Dhruva" for the Dhruva flow), entry, name, phone, raw_values, matched_source, matched_ref, matched_vendor_id, matched_vendor_name (both set for `vendor_to_koc` matches: whose lead it is), koc_first_seen_at, campaign}], total, page, page_size}` |
+| `GET /uploads/export` | The same rows and filters, no paging: `format=xlsx` (default) or `csv`. Columns: Sl. No, Uploaded at, Uploaded by, Flow, Vendor, Entry, Name, Phone, Matched source (Dhruva → KOC / Vendors → KOC for the new sources), Matched ref, Matched vendor, KOC first seen, Campaign, Uploaded values. Times in India time. Over 50,000 rows: 400 |
 | `GET /stats` | KPIs for `date_from` / `date_to`, `flow`, `vendor_id` (`matched_source` is ignored), and the Kwik sync's freshness: see below |
 
 **Stats response:**
@@ -2487,7 +2505,8 @@ Admins and view-only logins; vendor and Dhruva logins: 403.
   "uploaded_rows": 6, "new_saved": 3, "already_known": 3, "already_known_pct": 50.0,
   "by_source": [{"source": "kwik", "count": 1, "pct": 16.7}, {"source": "spin", "count": 1, "pct": 16.7},
                 {"source": "whatsapp", "count": 1, "pct": 16.7}, {"source": "wedding", "count": 0, "pct": 0.0},
-                {"source": "wedding_planner", "count": 0, "pct": 0.0}],
+                {"source": "wedding_planner", "count": 0, "pct": 0.0}, {"source": "dhruva", "count": 0, "pct": 0.0},
+                {"source": "vendor_to_koc", "count": 0, "pct": 0.0}],
   "checked_from": "2026-12-03",
   "by_vendor": [{"flow": "vendor_to_koc", "vendor_id": 2, "vendor_name": "Phodeo", "uploaded_rows": 3,
                  "new_saved": 1, "already_known": 2, "already_known_pct": 66.7, "by_source": ["…"]},
@@ -2498,8 +2517,9 @@ Admins and view-only logins; vendor and Dhruva logins: 403.
 }
 ```
 
-- `uploaded_rows` = `new_saved` + `already_known`; percentages are of `uploaded_rows`. Duplicates of a
-  flow's own leads and rows with errors are neither.
+- `uploaded_rows` = `new_saved` + `already_known`; percentages are of `uploaded_rows`. In-file
+  duplicates and rows with errors are neither. Since 2026-12-08 re-uploads of a flow's own leads count
+  in `already_known` (sources `dhruva`, `vendor_to_koc`), so totals from that day on are higher.
 - `new_saved`: Vendor → KOC and Dhruva → KOC leads created (bulk upload and single add; archived Dhruva
   leads too) in the period **and on or after `ALREADY_WITH_KOC_FROM`** (India day the check went live;
   older leads were never checked). Set it to the deployment day.

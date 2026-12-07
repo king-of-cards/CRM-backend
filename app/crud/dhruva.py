@@ -34,8 +34,39 @@ def _norm_name(name: str | None) -> str:
 
 
 # ── Duplicates ─────────────────────────────────────────────────────────
+def no_phone_key(lead: CleanLead) -> tuple[str, Any]:
+    """A lead without a phone is matched by its name (any case / spacing) and first event date."""
+    return _norm_name(lead.name), lead.first_date
+
+
+def in_file_duplicates(leads: list[CleanLead]) -> list[dict | None]:
+    """Uploads and adds: one entry per lead: None, or {"reason": "in_file", "row_index"}: a lead repeating
+    an earlier lead of the same list (any of its phones, last 10 digits; without a phone: the same name
+    and first event date). Saved leads are not looked at here: a phone KOC already has is "already
+    present" (app/services/already_with_koc.py)."""
+    seen_tail: dict[str, int] = {}
+    seen_name: dict[tuple, int] = {}
+    out: list[dict | None] = []
+    for index, lead in enumerate(leads):
+        dup = None
+        if lead.tails:
+            earlier = next((seen_tail[t] for t in sorted(lead.tails) if t in seen_tail), None)
+            if earlier is not None:
+                dup = {"reason": "in_file", "row_index": earlier}
+            for t in lead.tails:
+                seen_tail.setdefault(t, index)
+        elif lead.name:
+            key = no_phone_key(lead)
+            if key in seen_name:
+                dup = {"reason": "in_file", "row_index": seen_name[key]}
+            seen_name.setdefault(key, index)
+        out.append(dup)
+    return out
+
+
 def check_duplicates(db: Session, leads: list[CleanLead], exclude_id: int | None = None) -> list[dict | None]:
-    """One entry per lead: None, or {"reason": "existing", "lead_id"} / {"reason": "in_file", "row_index"}.
+    """Edits (PATCH): one entry per lead: None, or {"reason": "existing", "lead_id"} / {"reason":
+    "in_file", "row_index"}. (Uploads and adds: in_file_duplicates and the already-present check.)
     A duplicate: any of its phone numbers (last 10 digits) is one of a saved lead's (archived too)
     or of an earlier lead of the list; a lead without a phone: the same name (any case / spacing)
     and first event date as one without a phone."""

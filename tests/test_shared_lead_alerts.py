@@ -105,16 +105,18 @@ class UploadSummaryTests(SharedLeadAlertBase):
         rows = self.messages()
         self.assertEqual([(r.recipient_type, r.source, r.vendor_id) for r in rows],
                          [(RecipientType.ADMIN, "dhruva", None)] * 2)
-        self.assertEqual([r.parameters for r in rows], [["Dhruva", "1", "0", "1"], ["Dhruva", "3", "0", "1"]])
+        # "Again A" is a saved Dhruva lead's phone: already present ({{3}})
+        self.assertEqual([r.parameters for r in rows], [["Dhruva", "1", "0", "1"], ["Dhruva", "3", "1", "1"]])
 
-    def test_dhruva_already_with_koc_sends_duplicates_and_errors_do_not(self):
+    def test_dhruva_already_present_sends_errors_do_not(self):
         self.sheet_whatsapp(phone="919845022222")                       # KOC already has it: an International lead
         self.assertEqual(self.dhruva_add(name="Known", phones=["9845022222"]).status_code, 409)
         self.assertEqual([r.parameters for r in self.messages()], [["Dhruva", "1", "1", "0"]])
         self.assertEqual(self.dhruva_add(name="New", phones=["9845022223"]).status_code, 201)
-        self.assertEqual(self.dhruva_add(name="New again", phones=["9845022223"]).status_code, 409)   # duplicate
+        self.assertEqual(self.dhruva_add(name="New again", phones=["9845022223"]).status_code, 409)   # a Dhruva lead's
         self.assertEqual(self.dhruva_add(name="Bad", phones=["12"]).status_code, 422)
-        self.assertEqual(len(self.messages()), 2)
+        self.assertEqual([r.parameters for r in self.messages()],
+                         [["Dhruva", "1", "1", "0"], ["Dhruva", "1", "0", "1"], ["Dhruva", "1", "1", "0"]])
 
     def test_no_parameter_is_ever_empty(self):
         self.assertEqual(sla.upload_parameters("", 0, 0, 0), ["-", "0", "0", "0"])
@@ -190,8 +192,13 @@ class StoreVisitTests(SharedLeadAlertBase):
 
     def test_once_per_visit_vendor_and_phone_with_activity_on_each_lead(self):
         self.assertEqual(self.vtk_add().status_code, 201)
-        self.assertEqual(self.vtk_add(dict(LEAD, name="Asha again", date="2026-11-25")).status_code, 201)  # same phone
-        self.assertEqual(self.vtk_add(dict(LEAD, name="RJ's Asha"), who="rj").status_code, 201)            # another vendor
+        with Session(self.engine) as s:          # the same phone twice for Phodeo and once for RJ: saved before
+            now = whatsapp_alerts.utcnow()      # the 2026-12-08 upload rules (an upload now refuses them)
+            for vendor, name in (("phodeo", "Asha again"), ("rj", "RJ's Asha")):
+                s.add(VendorToKocLead(vendor_id=self.vendor_ids[vendor], name=name, phone="9845012345",
+                                      city="Bengaluru", source="manual", created_by=self.users[vendor].id,
+                                      created_at=now, updated_at=now))
+            s.commit()
         go_live = self.start()
         self.visit(700, "9845012345", go_live + timedelta(minutes=1))
         self.scan()

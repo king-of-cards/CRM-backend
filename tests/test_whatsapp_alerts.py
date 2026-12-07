@@ -103,12 +103,12 @@ class WhatsAppAlertTests(ApiTestBase, unittest.TestCase):
     def test_upload_saving_nothing_still_sends(self):
         self.add_lead()
         before = len(self.messages())
-        self.assertEqual(self.add_bulk([LEAD])["added"], 0)
+        self.assertEqual(self.add_bulk([LEAD])["added"], 0)            # its own saved lead: already present
         rows = self.messages()[before:]
         self.assertEqual(len(rows), 2)
-        self.assertEqual(rows[0].parameters, ["Phodeo", "1", "0", "0"])
+        self.assertEqual(rows[0].parameters, ["Phodeo", "1", "1", "0"])
 
-    def test_single_add_already_with_koc_sends_refused_ones_do_not(self):
+    def test_single_add_already_present_sends_errors_do_not(self):
         self.already_with_koc("9833333333")
         with self.logged_in("phodeo"):
             known = self.client.post(f"{VTK}/leads", json=dict(LEAD, phone="9833333333"))
@@ -117,7 +117,10 @@ class WhatsAppAlertTests(ApiTestBase, unittest.TestCase):
         self.add_lead()
         before = len(self.messages())
         with self.logged_in("phodeo"):
-            self.assertEqual(self.client.post(f"{VTK}/leads", json=LEAD).status_code, 409)          # duplicate
+            self.assertEqual(self.client.post(f"{VTK}/leads", json=LEAD).status_code, 409)          # its own lead
+        self.assertEqual([r.parameters for r in self.messages()[before:]], [["Phodeo", "1", "1", "0"]] * 2)
+        before = len(self.messages())
+        with self.logged_in("phodeo"):
             self.assertEqual(self.client.post(f"{VTK}/leads", json=dict(LEAD, phone="1")).status_code, 422)
         self.assertEqual(len(self.messages()), before)
 

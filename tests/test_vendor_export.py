@@ -194,25 +194,26 @@ class AdminExportTests(ExportTestCase):
 
 
 class RoundTripTests(ExportTestCase):
-    """An export uploads back unchanged (CSV and Excel): every row is valid and "already exists"."""
+    """An export uploads back unchanged (CSV and Excel): every row is valid and already present (any
+    vendor's saved phone; not a duplicate, which is only a repeat within the file)."""
 
-    def assert_all_duplicates(self, headers, resp, filename, expected_rows, **form):
+    def assert_all_already_present(self, headers, resp, filename, expected_rows, **form):
         self.assertEqual(resp.status_code, 200, resp.text)
         preview = self.preview(headers, resp.content, filename=filename, **form)
         self.assertEqual(preview.status_code, 200, preview.text)
         body = preview.json()
-        self.assertEqual((body["valid_count"], body["invalid_count"], body["duplicate_count"]),
-                         (0, 0, expected_rows), body)
+        self.assertEqual((body["valid_count"], body["invalid_count"], body["duplicate_count"],
+                          body["already_with_koc_count"]), (0, 0, 0, expected_rows), body)
         for row in body["rows"]:
             self.assertEqual(row["errors"], [], row)
-            self.assertTrue(row["duplicate"], row)
+            self.assertTrue(row["already_with_koc"], row)
         return body["rows"]
 
-    def test_vendor_export_uploads_back_as_duplicates(self):
+    def test_vendor_export_uploads_back_as_already_present(self):
         for fmt in ("csv", "xlsx"):
             with self.subTest(fmt=fmt):
                 resp = self.export(self.phodeo, f"format={fmt}&sort=lead_date&order=desc")
-                rows = self.assert_all_duplicates(self.phodeo, resp, f"export.{fmt}", 2)
+                rows = self.assert_all_already_present(self.phodeo, resp, f"export.{fmt}", 2)
                 by_phone = {r["phone"]: r for r in rows}
                 self.assertEqual(set(by_phone), {"9000000001", "9000000002"})     # ' and +91 removed
                 self.assertEqual(by_phone["9000000001"]["date"], "2026-01-05")    # "05 Jan 2026"
@@ -222,12 +223,11 @@ class RoundTripTests(ExportTestCase):
         for fmt in ("csv", "xlsx"):                                     # admin columns are ignored
             with self.subTest(fmt=fmt):
                 resp = self.export(self.admin, f"format={fmt}&vendor_id={self.other_id}")
-                self.assert_all_duplicates(self.other, resp, f"export.{fmt}", 1)
+                self.assert_all_already_present(self.other, resp, f"export.{fmt}", 1)
 
-    def test_export_for_another_vendor_is_new_leads(self):
+    def test_export_for_another_vendor_is_already_present_too(self):
         resp = self.export(self.admin, f"format=csv&vendor_id={self.phodeo_id}")
-        body = self.preview(self.other, resp.content, filename="export.csv").json()
-        self.assertEqual((body["valid_count"], body["invalid_count"], body["duplicate_count"]), (2, 0, 0))
+        self.assert_all_already_present(self.other, resp, "export.csv", 2)        # another vendor's phones
 
     def test_display_formats_are_cleaned(self):
         from app.services.vendor_lead_import import clean_phone, parse_file_date

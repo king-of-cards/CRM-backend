@@ -4,7 +4,8 @@ not saved because KOC already had the phone (app/services/already_with_koc.py), 
 Paths (prefix /api/v1/already-with-koc): uploads (list), uploads/export, stats.
 Filters (all three): date_from / date_to (upload day, India time), flow (vendor_to_koc | dhruva),
 vendor_id (repeatable; Vendor -> KOC vendors). uploads and uploads/export also: matched_source
-(repeatable). Vendor and Dhruva logins: 403.
+(repeatable: kwik, spin, whatsapp, wedding, wedding_planner, dhruva, vendor_to_koc). Vendor and Dhruva
+logins: 403.
 """
 import json
 from typing import Annotated, Literal
@@ -19,15 +20,17 @@ from app.services import vendor_lead_export as files
 router = APIRouter(prefix="/already-with-koc", tags=["already with KOC"])
 
 Flow = Literal["vendor_to_koc", "dhruva"]
-Source = Literal["kwik", "spin", "whatsapp", "wedding", "wedding_planner"]
+Source = Literal["kwik", "spin", "whatsapp", "wedding", "wedding_planner", "dhruva", "vendor_to_koc"]
 FLOW_LABELS = {FLOW_VTK: "Vendor → KOC", FLOW_DHRUVA: "Dhruva → KOC"}
 SOURCE_LABELS = {"kwik": "Kwik Engage", "spin": "Spin", "whatsapp": "International (WhatsApp)",
-                 "wedding": "Wedding", "wedding_planner": "Wedding planner"}
+                 "wedding": "Wedding", "wedding_planner": "Wedding planner", "dhruva": "Dhruva → KOC",
+                 "vendor_to_koc": "Vendors → KOC"}
 EXPORT_COLUMNS = [
     files.Column("Sl. No", "int", 8), files.Column("Uploaded at", "datetime", 20),
     files.Column("Uploaded by", "text", 22), files.Column("Flow", "text", 16), files.Column("Vendor", "text", 20),
     files.Column("Entry", "text", 10), files.Column("Name", "text", 28), files.Column("Phone", "phone", 14),
     files.Column("Matched source", "text", 24), files.Column("Matched ref", "text", 22),
+    files.Column("Matched vendor", "text", 20),
     files.Column("KOC first seen", "datetime", 20), files.Column("Campaign", "text", 30),
     files.Column("Uploaded values", "text", 60),
 ]
@@ -50,8 +53,10 @@ FiltersDep = Annotated[service.Filters, Depends(filters)]
 def list_uploads(db: DbSession, _user: ReadAdmin, f: FiltersDep, page: int = Query(1, ge=1),
                  page_size: PageSize = 25):
     """Newest first: {items: [{id, uploaded_at, uploaded_by, uploaded_by_name, flow, vendor_id,
-    vendor_name ("Dhruva" for the Dhruva flow), entry (bulk | manual), name, phone, raw_values,
-    matched_source, matched_ref, koc_first_seen_at, campaign}], total, page, page_size}."""
+    vendor_name ("Dhruva" for the Dhruva flow), entry (bulk | manual), name, phone ("" for a Dhruva lead
+    without a phone), raw_values, matched_source (kwik, spin, whatsapp, wedding, wedding_planner, dhruva,
+    vendor_to_koc), matched_ref, matched_vendor_id / matched_vendor_name (vendor_to_koc matches: whose
+    lead it is), koc_first_seen_at, campaign}], total, page, page_size}."""
     return service.list_rows(db, f, page, page_size)
 
 
@@ -74,7 +79,7 @@ def export_uploads(db: DbSession, _user: ReadAdmin, f: FiltersDep,
     rows = [[n, when(i["uploaded_at"]), i["uploaded_by_name"], FLOW_LABELS.get(i["flow"], i["flow"]),
              i["vendor_name"], i["entry"], i["name"], i["phone"],
              SOURCE_LABELS.get(i["matched_source"], i["matched_source"]), i["matched_ref"],
-             when(i["koc_first_seen_at"]), i["campaign"], json.dumps(i["raw_values"], ensure_ascii=False)]
+             i["matched_vendor_name"], when(i["koc_first_seen_at"]), i["campaign"], json.dumps(i["raw_values"], ensure_ascii=False)]
             for n, i in enumerate(service.export_items(db, f), start=1)]
     content = (files.to_xlsx(EXPORT_COLUMNS, rows, sheet_title="Already with KOC") if format == "xlsx"
                else files.to_csv(EXPORT_COLUMNS, rows))

@@ -272,8 +272,8 @@ class VendorToKocCheckTests(AlreadyWithKocTestBase, unittest.TestCase):
         ok = self.as_user("phodeo", "post", "/vendor-to-koc/leads", json={"name": "Fresh", "phone": FRESH})
         self.assertEqual(ok.status_code, 201, ok.text)
 
-    def test_existing_leads_are_untouched_and_their_duplicates_not_recorded(self):
-        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    def test_own_saved_lead_is_already_present_and_untouched(self):
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)          # before its Kwik send (2026-05-15)
         with Session(self.engine) as s:
             s.add(VendorToKocLead(vendor_id=self.phodeo_id, name="Old", phone=KWIK_SEEN, source="manual",
                                   created_by=self.users["phodeo"].id, created_at=now, updated_at=now))
@@ -281,17 +281,17 @@ class VendorToKocCheckTests(AlreadyWithKocTestBase, unittest.TestCase):
         before = [l.model_dump() for l in self.leads_of(self.phodeo_id)]
         preview = self.as_user("phodeo", "post", "/vendor-to-koc/upload/preview",
                                files={"file": ("leads.csv", csv_file([["Old", "", KWIK_SEEN, ""]]))}).json()
-        self.assertEqual((preview["rows"][0]["duplicate"], preview["rows"][0]["already_with_koc"]), (True, False))
+        self.assertEqual((preview["rows"][0]["duplicate"], preview["rows"][0]["already_with_koc"]), (False, True))
         bulk = self.as_user("phodeo", "post", "/vendor-to-koc/leads/bulk",
                             json={"leads": [{"name": "Old", "phone": KWIK_SEEN}]}).json()
-        self.assertEqual((bulk["duplicates_skipped"], bulk["already_with_koc"]), (1, 0))
+        self.assertEqual((bulk["duplicates_skipped"], bulk["already_with_koc"], bulk["added"]), (0, 1, 0))
         single = self.as_user("phodeo", "post", "/vendor-to-koc/leads", json={"name": "Old", "phone": KWIK_SEEN})
-        self.assertEqual(single.status_code, 409)
-        self.assertNotIsInstance(single.json()["detail"], dict)   # the duplicate message, not already_with_koc
+        self.assertEqual((single.status_code, single.json()["detail"]["code"]), (409, "already_with_koc"))
+        self.assert_nothing_revealed(single.json())
         self.assertEqual([l.model_dump() for l in self.leads_of(self.phodeo_id)], before)
-        self.assertEqual(self.records(), [])
-        listed = self.as_user("admin", "get", "/vendor-to-koc/leads").json()["items"]
-        self.assertNotIn("already_with_koc", str(listed))
+        # Recorded where it was first seen: the vendor's own lead (2026-01-01), not Kwik (2026-05-15)
+        self.assertEqual([(r.entry, r.matched_source) for r in self.records()],
+                         [("bulk", "vendor_to_koc"), ("manual", "vendor_to_koc")])
 
     def test_uploads_never_read_the_kwik_sheet(self):
         fetch = mock.Mock(side_effect=AssertionError("the sheet was read"))
@@ -358,6 +358,108 @@ class DhruvaCheckTests(AlreadyWithKocTestBase, unittest.TestCase):
         self.assertEqual(self.records()[0].uploaded_by, self.users["admin"].id)
 
 
+class NewSourcesTests(AlreadyWithKocTestBase, unittest.TestCase):
+    """Since 2026-12-08: Dhruva -> KOC and Vendor -> KOC leads (any vendor, the uploader's own too) are
+    sources; a duplicate is only a repeat within the same file; the source recorded is where the phone
+    was first seen."""
+
+    def vtk_lead(self, vendor, phone, created, name="Saved") -> int:
+        with Session(self.engine) as s:
+            row = VendorToKocLead(vendor_id=self.vendor_ids[vendor], name=name, phone=phone, source="manual",
+                                  created_by=self.users[vendor].id, created_at=created, updated_at=created)
+            s.add(row)
+            s.commit()
+            return row.id
+
+    def test_vendor_upload_against_own_and_other_vendors_leads(self):
+        own = self.vtk_lead("phodeo", FRESH, datetime(2026, 1, 1, tzinfo=timezone.utc))
+        other = self.vtk_lead("rj", FRESH2, datetime(2026, 1, 2, tzinfo=timezone.utc))
+        rows = [["Own", "", FRESH, ""], ["RJ's", "", FRESH2, ""], ["Own again", "", FRESH, ""], ["New", "", "9700000009", ""]]
+        preview = self.as_user("phodeo", "post", "/vendor-to-koc/upload/preview",
+                               files={"file": ("leads.csv", csv_file(rows))}).json()
+        self.assertEqual([(r["duplicate"], r["already_with_koc"]) for r in preview["rows"]],
+                         [(False, True), (False, True), (True, False), (False, False)])
+        self.assertEqual((preview["valid_count"], preview["duplicate_count"], preview["already_with_koc_count"]),
+                         (1, 1, 2))
+        self.assert_nothing_revealed(preview)
+        self.assertNotIn("vendor_to_koc", str(preview))
+        self.assertNotIn("RJ", str({k: v for k, v in preview.items() if k != "rows"}))
+        bulk = self.as_user("phodeo", "post", "/vendor-to-koc/leads/bulk", json={"leads": [
+            {"name": n, "phone": ph} for n, _, ph, _ in rows]}).json()
+        self.assertEqual((bulk["added"], bulk["duplicates_skipped"], bulk["already_with_koc"]), (1, 1, 2))
+        self.assertNotIn("vendor_to_koc", str(bulk))
+        self.assertEqual([(r.phone, r.matched_source, r.matched_ref) for r in self.records()],
+                         [(FRESH, "vendor_to_koc", str(own)), (FRESH2, "vendor_to_koc", str(other))])
+        # Admins see whose lead it was; the export too
+        items = {i["phone"]: i for i in self.as_user("admin", "get", "/already-with-koc/uploads").json()["items"]}
+        self.assertEqual((items[FRESH]["matched_vendor_id"], items[FRESH]["matched_vendor_name"]),
+                         (self.phodeo_id, "Phodeo"))
+        self.assertEqual(items[FRESH2]["matched_vendor_name"], "RJ")
+        export = self.as_user("admin", "get", "/already-with-koc/uploads/export", params={"format": "csv"}).text
+        self.assertIn("Matched vendor", export.splitlines()[0])
+        self.assertIn("Vendors → KOC", export)
+        filtered = self.as_user("admin", "get", "/already-with-koc/uploads",
+                                params={"matched_source": "vendor_to_koc"}).json()
+        self.assertEqual(filtered["total"], 2)
+        stats = self.as_user("admin", "get", "/already-with-koc/stats").json()
+        self.assertEqual({s["source"]: s["count"] for s in stats["by_source"]}["vendor_to_koc"], 2)
+
+    def test_dhruva_and_vendor_leads_match_each_other(self):
+        added = self.as_user("dhruva", "post", "/dhruva/leads", json={"name": "Archived", "phones": FRESH})
+        self.assertEqual(added.status_code, 201, added.text)
+        self.as_user("admin", "post", f"/dhruva/leads/{added.json()['id']}/archive")
+        vtk = self.as_user("phodeo", "post", "/vendor-to-koc/leads", json={"name": "Same", "phone": FRESH})
+        self.assertEqual((vtk.status_code, vtk.json()["detail"]["code"]), (409, "already_with_koc"))
+        self.assertNotIn("dhruva", str(vtk.json()).lower())
+        self.vtk_lead("rj", FRESH2, datetime(2026, 1, 1, tzinfo=timezone.utc))
+        dh = self.as_user("dhruva", "post", "/dhruva/leads/bulk", json={"leads": [
+            {"name": "Vendor's", "phones": f"9700000008, {FRESH2}"}]}).json()
+        self.assertEqual((dh["added"], dh["already_with_koc"]), (0, 1))
+        self.assertEqual([(r.flow, r.matched_source) for r in self.records()],
+                         [("vendor_to_koc", "dhruva"), ("dhruva", "vendor_to_koc")])
+
+    def test_dhruva_reupload_of_its_own_file(self):
+        rows = [lead_row("With Phone", FRESH, "2026-12-04"), lead_row("No Phone", None, "2026-12-05")]
+        first = self.as_user("dhruva", "post", "/dhruva/upload/preview",
+                             files={"file": ("leads.xlsx", sample_workbook(rows))}).json()
+        saved = self.as_user("dhruva", "post", "/dhruva/leads/bulk",
+                             json={"leads": [r["values"] for r in first["rows"]]}).json()
+        self.assertEqual(saved["added"], 2)
+        again_rows = rows + [lead_row("Phone Again", f"{FRESH2}, {FRESH}"), lead_row("no  PHONE", None, "2026-12-05"),
+                             lead_row("No Phone", None, "2026-12-06")]            # another first event date: new
+        again = self.as_user("dhruva", "post", "/dhruva/upload/preview",
+                             files={"file": ("leads.xlsx", sample_workbook(again_rows))}).json()
+        self.assertEqual([r["status"] for r in again["rows"]],
+                         ["already_with_koc", "already_with_koc", "duplicate", "duplicate", "ok"])
+        self.assertEqual(again["counts"]["duplicates_by_reason"], {"in_file": 2, "existing": 0})
+        self.assert_nothing_revealed(again)
+        bulk = self.as_user("dhruva", "post", "/dhruva/leads/bulk",
+                            json={"leads": [r["values"] for r in again["rows"]]}).json()
+        self.assertEqual((bulk["added"], bulk["already_with_koc"], bulk["duplicates_skipped"]), (1, 2, 2))
+        recs = self.records()
+        self.assertEqual([(r.phone, r.matched_source, r.name) for r in recs],
+                         [(FRESH, "dhruva", "With Phone"), ("", "dhruva", "No Phone")])
+        # Single add of the no-phone lead again: already present (allow_duplicate changes nothing)
+        single = self.as_user("dhruva", "post", "/dhruva/leads",
+                              json={"name": "No phone", "event_dates": ["2026-12-05"], "allow_duplicate": True})
+        self.assertEqual((single.status_code, single.json()["detail"]["code"]), (409, "already_with_koc"))
+
+    def test_the_source_recorded_is_where_the_phone_was_first_seen(self):
+        with Session(self.engine) as s:          # KWIK_SEEN: Kwik since 2026-05-15 (the sheet)
+            self.assertEqual(already_with_koc.check(s, [KWIK_SEEN])[KWIK_SEEN].source, "kwik")
+        self.vtk_lead("rj", KWIK_SEEN, datetime(2026, 4, 1, tzinfo=timezone.utc))      # earlier
+        with Session(self.engine) as s:
+            m = already_with_koc.check(s, [KWIK_SEEN])[KWIK_SEEN]
+            self.assertEqual((m.source, m.first_seen_at), ("vendor_to_koc", datetime(2026, 4, 1, tzinfo=timezone.utc)))
+        # A tie: International (2026-03-01, the base data) and a vendor lead the same moment: whatsapp first
+        self.vtk_lead("phodeo", WHATSAPP, datetime(2026, 3, 1, tzinfo=timezone.utc))
+        with Session(self.engine) as s:
+            self.assertEqual(already_with_koc.check(s, [WHATSAPP])[WHATSAPP].source, "whatsapp")
+        self.vtk_lead("phodeo", WORKFLOW, datetime(2000, 1, 1, tzinfo=timezone.utc))   # before the workflow row
+        with Session(self.engine) as s:
+            self.assertEqual(already_with_koc.check(s, [WORKFLOW])[WORKFLOW].source, "vendor_to_koc")
+
+
 class AdminApiTests(AlreadyWithKocTestBase, unittest.TestCase):
     def setUp(self):
         super().setUp()
@@ -388,7 +490,8 @@ class AdminApiTests(AlreadyWithKocTestBase, unittest.TestCase):
         self.assertEqual((body["uploaded_rows"], body["new_saved"], body["already_known"], body["already_known_pct"]),
                          (6, 3, 3, 50.0))
         self.assertEqual({s["source"]: s["count"] for s in body["by_source"]},
-                         {"kwik": 1, "spin": 1, "whatsapp": 1, "wedding": 0, "wedding_planner": 0})
+                         {"kwik": 1, "spin": 1, "whatsapp": 1, "wedding": 0, "wedding_planner": 0, "dhruva": 0,
+                          "vendor_to_koc": 0})
         per = {r["vendor_name"]: r for r in body["by_vendor"]}
         self.assertEqual((per["Phodeo"]["uploaded_rows"], per["Phodeo"]["new_saved"], per["Phodeo"]["already_known"],
                           per["Phodeo"]["already_known_pct"]), (3, 1, 2, 66.7))

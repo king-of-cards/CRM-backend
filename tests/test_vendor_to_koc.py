@@ -54,7 +54,7 @@ EXPECTED_PREVIEW = [
     {"row": 2, "name": "Asha Rao", "date": "2026-01-05", "phone": "8095852272", "city": "Bengaluru",
      "errors": [], "duplicate": False, "already_with_koc": False},
     {"row": 3, "name": "Ravi Kumar", "date": "2026-01-13", "phone": "9845012345", "city": "Mysuru",
-     "errors": [], "duplicate": False, "already_with_koc": False},
+     "errors": [], "duplicate": False, "already_with_koc": True},             # another vendor's lead
     {"row": 4, "name": "Meena", "date": None, "phone": "9845054321", "city": None,
      "errors": [], "duplicate": False, "already_with_koc": False},
     {"row": 5, "name": "Short Phone", "date": "2026-01-05", "phone": "984501234", "city": "Pune",
@@ -63,7 +63,7 @@ EXPECTED_PREVIEW = [
     {"row": 6, "name": "asha  RAO", "date": "2026-01-05", "phone": "8095852272", "city": "bengaluru",
      "errors": [], "duplicate": True, "already_with_koc": False},
     {"row": 7, "name": "Already Saved", "date": "2026-01-07", "phone": "9123456789", "city": "Chennai",
-     "errors": [], "duplicate": True, "already_with_koc": False},
+     "errors": [], "duplicate": False, "already_with_koc": True},             # this vendor's own lead
     {"row": 8, "name": "Day First", "date": "2026-04-03", "phone": "9876543210", "city": "Goa",
      "errors": [], "duplicate": False, "already_with_koc": False},
     {"row": 10, "name": "Bad Date", "date": "2026/01/05", "phone": "7012345678", "city": "Kochi",
@@ -215,9 +215,9 @@ class NotificationsAndHotTests(VendorToKocTestCase):
 class PreviewTests(VendorToKocTestCase):
     def setUp(self):
         super().setUp()
-        self.add_lead(self.phodeo_id, "9123456789", **SAVED)  # makes row 7 a duplicate (every field)
+        self.add_lead(self.phodeo_id, "9123456789", **SAVED)  # row 7: already present (own lead)
         self.add_lead(self.other_id, "9845012345", name="Ravi Kumar", lead_date=date(2026, 1, 13),
-                      city="Mysuru")                        # other vendor: not a duplicate
+                      city="Mysuru")                        # row 3: already present (another vendor's)
 
     def test_phodeo_sheet_preview(self):
         before = len(self.leads())
@@ -225,8 +225,8 @@ class PreviewTests(VendorToKocTestCase):
         self.assertEqual(resp.status_code, 200, resp.text)
         body = resp.json()
         self.assertEqual(body["rows"], EXPECTED_PREVIEW)
-        self.assertEqual((body["valid_count"], body["invalid_count"], body["duplicate_count"]),
-                         (4, 2, 2))
+        self.assertEqual((body["valid_count"], body["invalid_count"], body["duplicate_count"],
+                          body["already_with_koc_count"]), (3, 2, 1, 2))   # duplicate: only row 6 (repeats row 2)
         self.assertEqual(len(self.leads()), before)          # preview saves nothing
 
     def test_same_rows_as_csv_give_the_same_preview(self):
@@ -243,9 +243,7 @@ class PreviewTests(VendorToKocTestCase):
 
     def test_vendor_id_from_a_vendor_is_ignored(self):
         resp = self.preview(self.phodeo, make_xlsx(phodeo_rows()), vendor_id=self.other_id)
-        rows = {r["row"]: r for r in resp.json()["rows"]}
-        self.assertTrue(rows[7]["duplicate"])     # checked against Phodeo, not Other Vendor
-        self.assertFalse(rows[3]["duplicate"])
+        self.assertEqual(resp.json()["rows"], EXPECTED_PREVIEW)    # the same as without it
 
     def test_admins_cannot_preview(self):
         for form in ({}, {"vendor_id": self.other_id}):
@@ -295,18 +293,19 @@ class BulkTests(VendorToKocTestCase):
         self.add_lead(self.phodeo_id, "9123456789", **SAVED)
         preview = self.preview(self.phodeo, make_xlsx(phodeo_rows())).json()
         leads = [{k: r[k] for k in ("name", "date", "phone", "city")}
-                 for r in preview["rows"] if not r["errors"] and not r["duplicate"]]
+                 for r in preview["rows"] if not r["errors"] and not r["duplicate"] and r["row"] != 7]
         # The user edits rows in the UI before saving:
         leads[0]["phone"] = "98450123"          # valid in the preview, now too short
         leads[1] = dict(leads[2])               # now repeats another row (every field)
         leads.append({"name": "Edited Date", "date": "13-01-2026", "phone": "7012345678"})
         leads.append({"name": "already saved", "date": "2026-01-07", "phone": "9123456789",
-                      "city": "Chennai"})          # saved before (any case)
+                      "city": "Chennai"})          # saved before: already present
         resp = self.client.post(f"{BASE}/leads/bulk", headers=self.phodeo, json={"leads": leads})
         self.assertEqual(resp.status_code, 200, resp.text)
         body = resp.json()
         self.assertEqual(body["added"], 2)                  # leads[2] and leads[3]
-        self.assertEqual(body["duplicates_skipped"], 2)     # repeat + already saved
+        self.assertEqual(body["duplicates_skipped"], 1)     # the repeat
+        self.assertEqual(body["already_with_koc"], 1)       # saved before
         self.assertEqual(body["failed"], 2)
         self.assertEqual({(e["index"], e["field"]) for e in body["errors"]},
                          {(0, "phone"), (4, "date")})
