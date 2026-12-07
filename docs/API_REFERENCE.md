@@ -45,6 +45,7 @@ per-vendor access rules, and the CRM details endpoint `PUT /leads/{source}/{lead
 26. [Vendor logins: other vendors' Other wedding services hidden](#26-vendor-logins-other-vendors-other-wedding-services-hidden)
 27. [Update "Did not pick call"](#27-update-did-not-pick-call)
 28. [Filtered lists: caching and the background warm-up](#28-filtered-lists-caching-and-the-background-warm-up)
+29. [WhatsApp templates and contacts (managed in the app)](#29-whatsapp-templates-and-contacts-managed-in-the-app)
 
 ---
 
@@ -2320,12 +2321,13 @@ migration and refuses to run after it.
 ## 20. WhatsApp alerts (KwikEngage)
 
 Two WhatsApp template messages about leads **shared with KOC** (Vendor → KOC and Dhruva → KOC) go to
-every **active admin number** (the recipient list below) and, for Vendor → KOC, to that **vendor's
-active numbers** when its alerts switch is on ([section 25](#25-whatsapp-alerts-to-vendors)). Vendors
-also get their own alerts when KOC → Vendors leads are assigned to them (section 25).
+the **KOC contacts** and, for Vendor → KOC, to that **vendor's contacts** (unless the vendor is
+paused), each when its toggle for the alert is on. Templates and contacts are managed in the app:
+[section 29](#29-whatsapp-templates-and-contacts-managed-in-the-app). Alerts when KOC → Vendors leads
+are assigned to a vendor: [section 25](#25-whatsapp-alerts-to-vendors).
 
-**1. Upload summary** (`KWIKENGAGE_UPLOAD_SUMMARY_TEMPLATE_ID`, template `vendor_already_present_leads`,
-message kind `upload_summary`), after every upload and single add:
+**1. Upload summary** (template row `upload_summary`; first seeded from `KWIKENGAGE_UPLOAD_SUMMARY_TEMPLATE_ID`,
+template `vendor_already_present_leads`, message kind `upload_summary`), after every upload and single add:
 `POST /vendor-to-koc/leads/bulk`, `POST /vendor-to-koc/leads`, `POST /dhruva/leads/bulk`, `POST /dhruva/leads`.
 
 | | Value |
@@ -2336,10 +2338,12 @@ message kind `upload_summary`), after every upload and single add:
 | {{4}} | Uploaded to the CRM (saved) |
 
 Sent even when nothing was saved. A single add sends it when the lead was saved (`1, 0, 1`) or is already
-with KOC (`1, 1, 0`); a 409 duplicate or a 422 sends nothing. Who: Vendor → KOC → the vendor's numbers +
-the admin numbers; Dhruva → KOC (whoever adds it) → the admin numbers.
+with KOC (`1, 1, 0`); a 409 duplicate or a 422 sends nothing. Who: Vendor → KOC → the vendor's contacts +
+the KOC contacts; Dhruva → KOC (whoever adds it) → the KOC contacts. No branch: every contact with the
+toggle on gets it, whatever its branches.
 
-**2. Store visit** (`KWIKENGAGE_VISIT_TEMPLATE_ID`, template `vendor_lead_visited_store1`, message kind
+**2. Store visit** (template row `store_visit`; first seeded from `KWIKENGAGE_VISIT_TEMPLATE_ID`,
+template `vendor_lead_visited_store1`, message kind
 `store_visit`): a spin workflow row (every row with a phone counts as a visit) whose phone (last 10
 digits) matches a Vendor → KOC lead, or any phone of a Dhruva → KOC lead, **shared before the visit**
 (share date: the Vendor → KOC lead's `created_at`, the Dhruva lead's `sent_at`).
@@ -2360,10 +2364,12 @@ digits) matches a Vendor → KOC lead, or any phone of a Dhruva → KOC lead, **
   alerts each of them (and the admins once per vendor).
 - **Activity:** `Visited <branch> on <date>` (action and field `store_visit`, by `System`) is logged on
   every matching shared lead, whether or not a message was sent. Vendor logins see it on their own leads.
-- Who: Vendor → KOC → the vendor's numbers (when switched on) + the admin numbers; Dhruva → KOC → the
-  admin numbers. Ledger states: `alerted`, `alerts_off` (alerts disabled), `no_template`, `vendor_off`
-  (the vendor is switched off and no admin number is active), `no_numbers` (nobody to send to).
-  **No backlog:** a visit recorded while alerts were disabled or the template was not set is never sent later.
+- Who: the contacts with the `store_visit` toggle on **whose branches include the visit's branch**:
+  Vendor → KOC → the vendor's contacts (unless paused) + the KOC contacts; Dhruva → KOC → the KOC
+  contacts. Ledger states: `alerted`, `alerts_off` (alerts disabled), `no_template` (the template is off
+  or has no id), `vendor_off` (the vendor is paused and no KOC contact qualifies), `no_numbers` (nobody
+  to send to). **No backlog:** a visit recorded while alerts were disabled or the template was off is
+  never sent later.
 
 No parameter is ever empty (a missing value is sent as `-`). These two replace the old admin per-lead
 and bulk alerts (`KWIKENGAGE_LEAD_TEMPLATE_ID`, `KWIKENGAGE_BULK_TEMPLATE_ID` are no longer read; old
@@ -2373,21 +2379,17 @@ Requests only **queue** the messages (`crm_whatsapp_messages`); a background wor
 them within `WHATSAPP_WORKER_SECONDS` (default 15). Adding leads never waits for, or fails because of,
 KwikEngage. Network errors, timeouts, 429 and 5xx are retried after 30 s, 2 min, 10 min and 30 min
 (5 attempts); other errors (bad template, number or API key) fail at once. Messages older than 90 days
-are deleted. `WHATSAPP_ALERTS_ENABLED=false` (the default) queues nothing.
+are deleted. `WHATSAPP_ALERTS_ENABLED=false` (the default) queues nothing: it stays the master switch
+over the templates' on / off.
 
 Admins: everything. View-only: the GETs. Vendor and Dhruva logins: 403.
 
 | Method & path | What it does |
 |---|---|
-| `GET /whatsapp-alerts/status` | Settings check: `schema_problems` (`{table: {missing_columns, fix}}` for an alert table still in an older shape, `{}` when all is well; while `crm_whatsapp_messages` has one, `pending_messages` / `failed_messages` are `null`), `enabled`, `api_key_set` (the key is never returned), `upload_summary_template_id`, `visit_template_id`, `language`, `phone_format`, `worker_seconds`, `active_recipients`, `pending_messages`, `failed_messages`, `store_visit_alerts_started`, `store_visit_days` (7); for vendors: `vendor_assignment_alerts_enabled` (`VENDOR_ASSIGNMENT_ALERTS_ENABLED`), `vendor_templates_required` (the same: the two vendor templates are needed only when it is on), `vendor_lead_template_id`, `vendor_bulk_template_id`, `vendor_scan_seconds`, `vendor_new_lead_days` (7), `active_vendor_numbers`, `vendors_alerts_off`, `vendor_alerts_started` (`{source: {started_at, pairs}}`, see section 25) |
-| `GET /whatsapp-alerts/recipients` | `[{id, name, phone, is_active}]`, by name. `phone` is E.164 (`+919845012345`) |
-| `POST /whatsapp-alerts/recipients` | Body `{name, phone, is_active?}`. Any Indian format or `+<country code>…`. 201; 422 bad number; 409 already on the list. Logged (`added`) |
-| `PATCH /whatsapp-alerts/recipients/{id}` | Body: any of `{name, phone, is_active}`; only the fields sent change. `is_active: false` pauses a number without removing it. 409 if the new number is already on the list. Logged with before / after: `paused` / `resumed` when only `is_active` changed, else `edited`; nothing changed = nothing logged |
-| `DELETE /whatsapp-alerts/recipients/{id}` | 204. Messages already queued for it are still sent. Logged (`removed`, with the old values) |
-| `GET /whatsapp-alerts/messages` | `?status=pending\|sending\|sent\|failed&recipient_type=admin\|vendor&vendor_id=&kind=&page=&page_size=`, newest first. Each item: `id, kind (upload_summary / store_visit / vendor_assigned / vendor_assigned_bulk / test; older rows: vendor_lead / vendor_bulk), recipient_type (admin / vendor), status, recipient_name, to_phone, template_id, parameters, source, lead_id, lead_key, lead_count, vendor_id, attempts, next_attempt_at, last_error, provider_status_code, provider_response, provider_message_id, created_at, sent_at` |
+| `GET /whatsapp-alerts/status` | Settings check: `schema_problems` (`{table: {missing_columns, fix}}` for an alert table still in an older shape, `{}` when all is well; while `crm_whatsapp_messages` has one, `pending_messages` / `failed_messages` are `null`), `enabled`, `api_key_set` (the key is never returned), `phone_format`, `worker_seconds`, `templates` (as `GET /templates`, section 29), `active_koc_contacts`, `active_vendor_contacts`, `vendors_paused`, `contacts_not_moved` (true: the old number lists have rows but there are no contacts: run the 2026-12-08 migration), `pending_messages`, `failed_messages`, `store_visit_alerts_started`, `store_visit_days` (7); for vendors: `vendor_assignment_alerts_enabled` (the `vendor_lead` or `vendor_bulk` template is on), `vendor_templates_required` (the same), `vendor_scan_seconds`, `vendor_new_lead_days` (7), `vendor_alerts_started` (`{source: {started_at, pairs}}`, see section 25) |
+| `GET /whatsapp-alerts/messages` | `?status=pending\|sending\|sent\|failed&recipient_type=admin\|vendor&vendor_id=&kind=&page=&page_size=`, newest first. `recipient_type`: `admin` = a KOC contact, `vendor` = a vendor's contact; `recipient_id` is the contact (rows from before 2026-12-08: the old lists' ids, kept on each contact as `legacy_id`). Each item: `id, kind (upload_summary / store_visit / vendor_assigned / vendor_assigned_bulk / test; older rows: vendor_lead / vendor_bulk), recipient_type (admin / vendor), status, recipient_name, to_phone, template_id, parameters, source, lead_id, lead_key, lead_count, vendor_id, attempts, next_attempt_at, last_error, provider_status_code, provider_response, provider_message_id, created_at, sent_at` |
 | `POST /whatsapp-alerts/messages/{id}/retry` | Failed messages only (else 409): back to the queue with fresh attempts |
-| `POST /whatsapp-alerts/test` | Body `{recipient_id, template: "upload_summary" \| "visit"}` (default `upload_summary`). Sends sample values **now** and returns the message (with KwikEngage's answer). Works while alerts are disabled. 400 if the API key or template id is missing. Logged (`test`, with the result) |
-| `GET /whatsapp-alerts/log` | The change log of both number lists and the vendor switches: `?kind=admin_number\|vendor_number\|vendor_alerts&vendor_id=&number_id=&page=&page_size=`, newest first. Each item: `id, kind, action (added / edited / paused / resumed / removed / test / alerts_on / alerts_off), number_id, vendor_id, before, after, actor_user_id, actor_name, created_at`. `before` / `after` are `{id, name, phone, is_active[, vendor_id]}` (a switch: `{alerts_enabled}`; a test's `after` adds `template, message_id, status, error`) |
+| `GET /whatsapp-alerts/log` | The change log of contacts, templates and vendor pauses (section 29): `?kind=contact\|template\|vendor_paused&vendor_id=&number_id=&page=&page_size=` (`number_id`: a contact id), newest first. Each item: `id, kind, action, number_id, vendor_id, before, after, actor_user_id, actor_name, created_at`. Rows from before 2026-12-08 keep their kinds `admin_number` / `vendor_number` / `vendor_alerts` (also filterable) and actions `alerts_on` / `alerts_off` |
 
 | `GET /whatsapp-alerts/store-visit-alerts` | The store visit ledger: `?flow=vendor_to_koc\|dhruva&vendor_id=&state=&page=&page_size=`, newest first. Each item: `id, visit_id, flow, vendor_id (null for Dhruva), phone, lead_ids, branch, visited_at, state, message_id, message_count, created_at` |
 
@@ -2396,9 +2398,10 @@ lead; an upload summary's `lead_count` is {{2}}.
 
 `sent` means KwikEngage accepted the message (HTTP 2xx), not that WhatsApp delivered it.
 
-Schema: the app creates the tables (`create_all`); the vendor additions: `migrations/2026-12-04_vendor_whatsapp.sql`,
-then `migrations/2026-12-07_vendor_lead_alerts_fix.sql`, then the store visit ledger:
-`migrations/2026-12-04_store_visit_alerts.sql`. Settings: `.env.example`.
+Schema: the app creates the tables (`create_all`); on the existing database run, in this order:
+`migrations/2026-12-04_vendor_whatsapp.sql`, `migrations/2026-12-07_vendor_lead_alerts_fix.sql`,
+`migrations/2026-12-04_store_visit_alerts.sql`, then `migrations/2026-12-08_whatsapp_contacts_templates.sql`
+(section 29). Settings: `.env.example`.
 
 **A table in an older shape** (its migration not run yet) no longer gives a 500: the message log, retry
 and test sends (`crm_whatsapp_messages`) and `GET /vendor-lead-alerts` (`crm_vendor_lead_alerts`)
@@ -2781,30 +2784,38 @@ itself stays as the sheet has it (`null`).
 ## 25. WhatsApp alerts to vendors
 
 When a **KOC → Vendors lead** (Spin, International, Wedding, Wedding planner) is **assigned to a
-vendor**, by the automatic rules (sheet, branch, area, partner) or by an admin, every **active number
-of that vendor** gets a WhatsApp template message, through the same outbox, worker, retries and delivery
-tracking as [section 20](#20-whatsapp-alerts-kwikengage) (`recipient_type: "vendor"` in the message log).
+vendor**, by the automatic rules (sheet, branch, area, partner) or by an admin, the **vendor's contacts**
+(unless the vendor is paused) and any **KOC contact** with the toggle on get a WhatsApp template
+message, through the same outbox, worker, retries and delivery tracking as
+[section 20](#20-whatsapp-alerts-kwikengage) (`recipient_type` `vendor` / `admin` in the message log).
+Who gets what: [section 29](#29-whatsapp-templates-and-contacts-managed-in-the-app).
 
-**Off by default: `VENDOR_ASSIGNMENT_ALERTS_ENABLED=false`.** While it is false:
+**Per contact:** each contact gets the new leads of its branches (a Spin lead has the workflow branch;
+International, Wedding and planner leads have none and go to every branch list): one lead → the
+`vendor_lead` template (if its `vendor_lead` toggle is on); several → one summary, `vendor_bulk` (if its
+`vendor_bulk` toggle is on). So two contacts of one vendor may get different messages for the same scan.
+
+**Off while both vendor templates are off** (template rows `vendor_lead` and `vendor_bulk`, section 29;
+seeded on from the .env only when `VENDOR_ASSIGNMENT_ALERTS_ENABLED=true` and the ids are set; the
+default is off). While both are off:
 
 - no "new lead assigned" alert is queued and nothing is recorded in `crm_vendor_lead_alerts`, whether
   from an admin's assignment, a single add, an upload or the scan;
 - the scan doesn't read the assignments at all; it still runs every `VENDOR_ALERT_SCAN_SECONDS` for
   the store visit check of [section 20](#20-whatsapp-alerts-kwikengage);
-- the two templates below aren't needed: `GET /whatsapp-alerts/status` returns
-  `vendor_assignment_alerts_enabled: false` and `vendor_templates_required: false`;
-- the vendors' numbers, their switches, test sends, store visit alerts and upload summaries work as
-  before.
+- `GET /whatsapp-alerts/status` returns `vendor_assignment_alerts_enabled: false` and
+  `vendor_templates_required: false`;
+- contacts, pauses, test sends, store visit alerts and upload summaries work as before.
 
-Set it to `true` to turn the alerts on. A source that never started starts at the next scan (go-live
-then: nothing before it alerts). A source that had started before (the setting was on, then off, then
-on again) keeps its go-live: assignments made while it was off are new pairs then, with the usual
-rules (automatic ones alert only for leads that arrived in the last 7 days).
+Turn one on (`PATCH /templates/vendor_lead` or `/vendor_bulk` with `{enabled: true}`) to start. A source
+that never started starts at the next scan (go-live then: nothing before it alerts). A source that had
+started before (on, then off, then on again) keeps its go-live: assignments made while off are new
+pairs then, with the usual rules (automatic ones alert only for leads that arrived in the last 7 days).
 
-| What | Template | Parameters |
+| What | Template row (first seeded from) | Parameters |
 |---|---|---|
-| One lead for the vendor | `KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID` | {{1}} vendor · {{2}} lead name (the phone when there is no name) · {{3}} lead phone · {{4}} city · {{5}} source · {{6}} date (IST, "4 Dec 2026") |
-| Several at once (one upload, one scan) | `KWIKENGAGE_VENDOR_BULK_TEMPLATE_ID` | {{1}} date · {{2}} vendor · {{3}} number of leads · {{4}} per source ("Spin 3, Wedding 1") |
+| One lead for the contact | `vendor_lead` (`KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID`) | {{1}} vendor · {{2}} lead name (the phone when there is no name) · {{3}} lead phone · {{4}} city · {{5}} source · {{6}} date (IST, "4 Dec 2026") |
+| Several at once (one upload, one scan) | `vendor_bulk` (`KWIKENGAGE_VENDOR_BULK_TEMPLATE_ID`) | {{1}} date · {{2}} vendor · {{3}} number of leads · {{4}} per source ("Spin 3, Wedding 1") |
 
 City: Spin → the lead's city, else its branch's city; International → the country; Wedding → city;
 Planner → wedding city, else home city. Source: `Spin`, `International`, `Wedding`, `Wedding planner`.
@@ -2827,10 +2838,12 @@ Missing values are sent as `-`. Message kinds: `vendor_assigned`, `vendor_assign
   `vendor_alerts_started`). A lead the CRM saw before that time never alerts automatically.
 - **Arrived:** Spin → `created_at` (the workflow's, or the uploaded "Received"); International and
   Wedding → the sheet's submitted time (first seen when blank); Planner → first seen.
-- **No backlog:** while `WHATSAPP_ALERTS_ENABLED=false`, the vendor's switch is off, it has no active
-  number or the vendor template id is not set, new assignments are recorded (`alerts_off`,
-  `vendor_off`, `no_numbers`, `no_template`) and are **not** sent later. An admin's own assignment of
-  such a lead later still alerts.
+- **No backlog:** new assignments that nobody gets are recorded and **not** sent later:
+  `alerts_off` (`WHATSAPP_ALERTS_ENABLED=false`), `no_template` (a contact would get it but the template
+  it needs is off), `vendor_off` (the vendor is paused and no KOC contact gets it), `no_numbers` (no
+  active contact with the toggle on and the branch). `alerted` when at least one contact got it; the
+  ledger's `message_id` is the first message covering the lead and `message_count` how many did. An
+  admin's own assignment of a lead not alerted yet still alerts later.
 - Removed and archived leads, and inactive vendors, are never alerted. Alerts never slow down or fail
   the assignment itself.
 
@@ -2839,21 +2852,16 @@ Dhruva logins: 403. Every change applies at once and is logged in `GET /whatsapp
 
 | Method & path | What it does |
 |---|---|
-| `GET /vendors` | Every vendor: `[{vendor_id, vendor_name, vendor_active, alerts_enabled, active_numbers, numbers: [{id, vendor_id, name, phone, is_active}]}]` |
-| `GET /vendors/{vendor_id}/numbers` | The vendor's numbers, by name. 404 unknown vendor |
-| `POST /vendors/{vendor_id}/numbers` | Body `{name, phone, is_active?}`. Any Indian format or `+<country code>…`. 201; 422 bad number; 409 the vendor already has it (another vendor may have the same number). Logged (`added`) |
-| `PATCH /vendor-numbers/{id}` | Body: any of `{name, phone, is_active}`. `is_active: false` = paused. Logged: `paused` / `resumed` / `edited`, with before / after |
-| `DELETE /vendor-numbers/{id}` | 204. Messages already queued for it are still sent. Logged (`removed`) |
-| `POST /vendor-numbers/{id}/test` | Body `{template: "lead" \| "bulk" \| "upload_summary" \| "visit"}` (the last two: section 20's templates, with this vendor's name). Sends the template with sample values **now** to this number (also while alerts are disabled or the number is paused) and returns the message. 400 if the API key or template id is missing. Logged (`test`) |
-| `PUT /vendors/{vendor_id}/alerts` | Body `{enabled}`: the vendor's switch, for all its numbers. Off = nothing is queued for the vendor. Logged (`alerts_on` / `alerts_off`) when it changes |
 | `GET /vendor-lead-alerts` | Why a vendor was or wasn't alerted: `?vendor_id=&source=&lead_key=&state=&page=&page_size=`, newest first. Each item: `id, source, lead_key, vendor_id, state (alerted / baseline / old_lead / alerts_off / vendor_off / no_numbers / no_template), how (manual / sheet / branch / suggested / partner), trigger (baseline / scan / manual / added / import), message_id, message_count, actor_user_id, created_at, updated_at` |
 
-Vendor numbers also get the upload summary and store visit alerts of their Vendor → KOC leads
-(section 20); the switch turns those off too (the admins still get them).
+Contacts, templates and vendor pauses: [section 29](#29-whatsapp-templates-and-contacts-managed-in-the-app).
+Vendor contacts also get the upload summary and store visit alerts of their Vendor → KOC leads
+(section 20); pausing the vendor stops those too (KOC contacts still get them).
 
-Settings: `VENDOR_ASSIGNMENT_ALERTS_ENABLED` (default `false`), `KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID`, `KWIKENGAGE_VENDOR_BULK_TEMPLATE_ID`,
-`VENDOR_ALERT_SCAN_SECONDS` (it also runs the store visit check of section 20) (plus the section 20 ones: `WHATSAPP_ALERTS_ENABLED`, the API key,
-language, phone format).
+Settings: `VENDOR_ALERT_SCAN_SECONDS` (it also runs the store visit check of section 20);
+`VENDOR_ASSIGNMENT_ALERTS_ENABLED`, `KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID` and
+`KWIKENGAGE_VENDOR_BULK_TEMPLATE_ID` only seed the template rows (section 29); plus the section 20 ones
+(`WHATSAPP_ALERTS_ENABLED`, the API key, phone format).
 
 Schema: `migrations/2026-12-04_vendor_whatsapp.sql`. Run it **before** deploying: the new code reads two
 new columns of `crm_whatsapp_messages` (`recipient_type`, `lead_key`). Then
@@ -2982,3 +2990,86 @@ Most of what's left per list call is round trips (2–3 per database) and ~250�
 (assignment, the page's lead details, also-in). On a server in the same AWS region as the databases
 each round trip is ~1 ms instead of 22–50 ms.
 
+---
+
+## 29. WhatsApp templates and contacts (managed in the app)
+
+Since 2026-12-08 who gets which WhatsApp alert is managed in the app, not in `.env`: one **template**
+per alert type and one list of **contacts** (KOC and vendors). The code: `app/services/whatsapp_contacts.py`.
+
+| Alert type | What | Has a branch |
+|---|---|---|
+| `upload_summary` | Vendor → KOC / Dhruva → KOC upload or single add (section 20) | No |
+| `store_visit` | A shared lead's phone spun at a store (section 20) | Yes: the visit's branch |
+| `vendor_lead` | One KOC → Vendors lead assigned to a vendor (section 25) | Spin leads: the lead's branch; others: no |
+| `vendor_bulk` | Several at once: the summary (section 25) | As `vendor_lead`, per lead |
+
+**An alert goes to a contact only when** all of these hold:
+
+1. its **template is on** and has a KwikEngage template id (and `WHATSAPP_ALERTS_ENABLED=true`, the
+   master switch);
+2. the **contact is active**;
+3. the contact's **toggle** for that alert type is on;
+4. when the alert has a branch: the branch is one of the contact's **branches** (`all_branches`
+   always matches; an alert without a branch goes to every contact, whatever its branches);
+5. a **vendor contact**: the alert is **about its vendor**, and the vendor is **not paused**.
+   KOC contacts (no vendor) get the alerts about every vendor and about Dhruva; Dhruva alerts go to
+   KOC contacts only.
+
+**Vendor paused** (`PUT /vendors/{id}/paused`): none of that vendor's contacts gets any alert; their
+toggles are kept, and unpausing applies them again unchanged. KOC contacts still get the alerts about
+that vendor. (It is the old per-vendor switch, same table and values: `crm_vendor_alert_settings`,
+`alerts_enabled = 0` = paused.)
+
+**Templates** (`crm_whatsapp_templates`): at startup the app adds any missing row from `.env`
+(`KWIKENGAGE_UPLOAD_SUMMARY_TEMPLATE_ID`, `KWIKENGAGE_VISIT_TEMPLATE_ID`, `KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID`,
+`KWIKENGAGE_VENDOR_BULK_TEMPLATE_ID`, `KWIKENGAGE_TEMPLATE_LANGUAGE`): on when its id is set; the two
+vendor ones also need `VENDOR_ASSIGNMENT_ALERTS_ENABLED=true`. So the first start behaves exactly as
+before. From then on the rows count and `.env` changes are ignored (`.env` is only used while a row
+is missing). Each message is sent in its template's language.
+
+Admins: everything. View-only: the GETs. Vendor and Dhruva logins: 403. Every change applies at once
+and is logged (`GET /log`, section 20) with before / after values. Prefix `/api/v1/whatsapp-alerts`.
+
+| Method & path | What it does |
+|---|---|
+| `GET /templates` | The four, in the order above: `[{alert_type, label, template_id (null = none), language, enabled, ready (on and has an id), source (table, or env while its row is missing), parameters (the {{n}} the code fills, read-only), updated_by (null = seeded), updated_at}]` |
+| `PATCH /templates/{alert_type}` | Body: any of `{template_id, language, enabled}`; only the fields sent change. **422** when it would be on without an id (turning on with none, or clearing the id of one that is on); 422 unknown alert type or field. Off = nothing queued for this alert (messages already queued are still sent; nothing is sent later). Logged (kind `template`): `paused` / `resumed` when only `enabled` changed, else `edited`; nothing changed = nothing logged |
+| `POST /templates/{alert_type}/test` | Body `{contact_id}`. Sends this template with sample values **now** to the contact and returns the message (with KwikEngage's answer). Works while the template is off, the contact paused or `WHATSAPP_ALERTS_ENABLED=false`. 400 if the API key or the template id is missing; 404 unknown contact. Logged (kind `contact`, action `test`, with the result) |
+| `GET /contacts` | `?vendor_id=&koc=true\|false&active=true\|false`. KOC contacts first, then by vendor; each by name: `[{id, name, phone (E.164), vendor_id (null = KOC), vendor_name, all_branches, branch_ids (Branches page ids, [] when all), is_active, alerts: {upload_summary, store_visit, vendor_lead, vendor_bulk}, created_at, updated_at}]` |
+| `POST /contacts` | Body `{name, phone, vendor_id?, all_branches? (true), branch_ids?, is_active? (true), alerts?}`. Any Indian phone format or `+<country code>…`. Toggles not sent: a KOC contact gets `upload_summary` + `store_visit` on, a vendor contact all four. 201; 422 bad number, unknown vendor, unknown branch or no branch when not all branches; **409** its owner (KOC, or that vendor) already has the number (KOC and a vendor, or two vendors, may share one). Logged (`added`) |
+| `PATCH /contacts/{id}` | Body: any of `{name, phone, vendor_id (null = make it a KOC contact), all_branches, branch_ids, is_active, alerts}`; only the fields sent change (in `alerts`, only the toggles sent). `is_active: false` = paused: kept, gets nothing. 409 as above. Logged with before / after: `paused` / `resumed` when only `is_active` changed, else `edited`; nothing changed = nothing logged |
+| `DELETE /contacts/{id}` | 204. Messages already queued for it are still sent. Logged (`removed`, with the old values) |
+| `POST /contacts/{id}/test` | Body `{template: "upload_summary" \| "store_visit" \| "vendor_lead" \| "vendor_bulk"}` (default `upload_summary`). As `POST /templates/{alert_type}/test` |
+| `GET /vendors` | Every vendor (active first, then by name): `[{vendor_id, vendor_name, vendor_active, paused, contacts, active_contacts}]` |
+| `PUT /vendors/{vendor_id}/paused` | Body `{paused}`. Logged (kind `vendor_paused`, `paused` / `unpaused`, before / after `{paused}`) when it changes. 404 unknown vendor |
+
+Change log `before` / `after` of a contact: `{id, name, phone, vendor_id, all_branches, branch_ids,
+is_active, alerts}`; of a template: `{alert_type, template_id, language, enabled}`; a test's `after`
+adds `template, message_id, status, error`.
+
+**Removed** (the frontend moves to the paths above in the same release): `GET/POST /recipients`,
+`PATCH/DELETE /recipients/{id}`, `POST /test`, `GET/POST /vendors/{id}/numbers`,
+`PATCH/DELETE /vendor-numbers/{id}`, `POST /vendor-numbers/{id}/test`, `PUT /vendors/{id}/alerts`
+(→ `PUT /vendors/{id}/paused`, with the opposite meaning: `{paused: true}` = the old `{enabled: false}`).
+`GET /vendors` now returns `paused` and contact counts instead of `alerts_enabled` and `numbers`.
+`/status` returns `templates` and contact counts instead of the template ids and `active_recipients` /
+`active_vendor_numbers` / `vendors_alerts_off`.
+
+**Migration** `migrations/2026-12-08_whatsapp_contacts_templates.sql`: run it **after** the three
+earlier WhatsApp migrations (`2026-12-04_vendor_whatsapp.sql`, `2026-12-07_vendor_lead_alerts_fix.sql`,
+`2026-12-04_store_visit_alerts.sql`) and **before** deploying the new code. It creates the two tables
+and copies today's numbers, so every alert goes to exactly the same numbers as before:
+
+| From | To | Toggles |
+|---|---|---|
+| Admin numbers (`crm_whatsapp_recipients`) | KOC contacts | `upload_summary`, `store_visit` on; `vendor_lead`, `vendor_bulk` off |
+| Vendor numbers (`crm_vendor_whatsapp_numbers`) | That vendor's contacts | All four on (only ever about their own vendor) |
+
+All branches, active / paused as before, the original `created_at`, and `legacy_table` / `legacy_id`
+(the old row) on each. The vendors' switches need no move: they are the paused flag. Safe to run
+twice (a row already copied, or a number its owner already has, is skipped); its last step checks that
+no number is missing. The old tables are kept, unchanged, no longer read. Until the migration has run
+the new code has no contacts, so **nobody gets any alert**: the server logs an ERROR at startup and
+`/status` shows `contacts_not_moved: true`. Rollback (before anything was changed in the app): drop
+the two new tables and deploy the previous code.

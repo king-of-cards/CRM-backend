@@ -1,5 +1,5 @@
 """WhatsApp alerts: the upload summary queued when vendors add leads, sending through KwikEngage (fake HTTP), retries,
-the recipients API and the test send. In-memory SQLite; KwikEngage is never really called."""
+the contacts API and the test send. In-memory SQLite; KwikEngage is never really called."""
 import json
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -9,11 +9,12 @@ import httpx
 from sqlmodel import Session, select
 
 from tests.test_crm_leads_api import API, ApiTestBase
+from tests.whatsapp_helpers import add_contacts, contact
 
 from app.core.config import settings
-from app.models.whatsapp_alert import MessageKind, MessageStatus, WhatsAppMessage, WhatsAppRecipient
+from app.models.whatsapp_alert import MessageKind, MessageStatus, WhatsAppMessage
 from app.models.whatsapp_lead import WhatsAppLead
-from app.services import kwikengage, whatsapp_alerts
+from app.services import kwikengage, whatsapp_alerts, whatsapp_contacts
 
 VTK = f"{API}/vendor-to-koc"
 WA = f"{API}/whatsapp-alerts"
@@ -42,14 +43,9 @@ class WhatsAppAlertTests(ApiTestBase, unittest.TestCase):
         self.settings_patches = [mock.patch.object(settings, k, v) for k, v in SETTINGS.items()]
         for p in self.settings_patches:
             p.start()
-        now = whatsapp_alerts.utcnow()
-        with Session(self.engine) as s:
-            s.add_all([
-                WhatsAppRecipient(name="Owner", phone_e164="+919900000001", is_active=True, created_at=now, updated_at=now),
-                WhatsAppRecipient(name="Manager", phone_e164="+919900000002", is_active=True, created_at=now, updated_at=now),
-                WhatsAppRecipient(name="Away", phone_e164="+919900000003", is_active=False, created_at=now, updated_at=now),
-            ])
-            s.commit()
+        self.owner_id, _, _ = add_contacts(self.engine, contact("Owner", "+919900000001"),
+                                           contact("Manager", "+919900000002"),
+                                           contact("Away", "+919900000003", active=False))
 
     def tearDown(self):
         for p in self.settings_patches:
@@ -138,7 +134,7 @@ class WhatsAppAlertTests(ApiTestBase, unittest.TestCase):
         self.assertEqual(whatsapp_alerts.today_label(datetime(2026, 3, 5, 1, 0, tzinfo=timezone.utc)), "5 Mar 2026")
 
     def test_a_queue_failure_does_not_fail_adding_the_lead(self):
-        with mock.patch.object(whatsapp_alerts, "active_recipients", side_effect=RuntimeError("db hiccup")):
+        with mock.patch.object(whatsapp_contacts, "recipients", side_effect=RuntimeError("db hiccup")):
             self.add_lead()
             self.add_bulk([dict(LEAD, phone="9845011111"), dict(LEAD, phone="9845022222")])
         self.assertEqual(self.messages(), [])
@@ -221,24 +217,26 @@ class WhatsAppAlertTests(ApiTestBase, unittest.TestCase):
             self.assertEqual(whatsapp_alerts.process_due(s, client=fake_client())[MessageStatus.SENT], 2)
 
     # ── admin API ──
-    def test_recipients_api(self):
+    def test_contacts_api(self):
         with self.logged_in("admin"):
-            created = self.client.post(f"{WA}/recipients", json={"name": "  New   Person ", "phone": "+91 98450 77777"})
+            created = self.client.post(f"{WA}/contacts", json={"name": "  New   Person ", "phone": "+91 98450 77777"})
             self.assertEqual(created.status_code, 201, created.text)
             self.assertEqual(created.json()["name"], "New Person")
             self.assertEqual(created.json()["phone"], "+919845077777")
+            self.assertEqual(created.json()["alerts"], {"upload_summary": True, "store_visit": True,
+                                                        "vendor_lead": False, "vendor_bulk": False})
             rid = created.json()["id"]
-            self.assertEqual(self.client.post(f"{WA}/recipients", json={"name": "Again", "phone": "09845077777"}).status_code, 409)
-            self.assertEqual(self.client.post(f"{WA}/recipients", json={"name": "Bad", "phone": "12345"}).status_code, 422)
-            self.assertEqual(self.client.patch(f"{WA}/recipients/{rid}", json={"is_active": False}).json()["is_active"], False)
-            self.assertEqual(len(self.client.get(f"{WA}/recipients").json()), 4)
-            self.assertEqual(self.client.delete(f"{WA}/recipients/{rid}").status_code, 204)
+            self.assertEqual(self.client.post(f"{WA}/contacts", json={"name": "Again", "phone": "09845077777"}).status_code, 409)
+            self.assertEqual(self.client.post(f"{WA}/contacts", json={"name": "Bad", "phone": "12345"}).status_code, 422)
+            self.assertEqual(self.client.patch(f"{WA}/contacts/{rid}", json={"is_active": False}).json()["is_active"], False)
+            self.assertEqual(len(self.client.get(f"{WA}/contacts").json()), 4)
+            self.assertEqual(self.client.delete(f"{WA}/contacts/{rid}").status_code, 204)
             status_ = self.client.get(f"{WA}/status").json()
-        self.assertEqual((status_["active_recipients"], status_["api_key_set"]), (2, True))
+        self.assertEqual((status_["active_koc_contacts"], status_["api_key_set"]), (2, True))
         self.assertNotIn("test-key", json.dumps(status_))
         with self.logged_in("phodeo"):
-            self.assertEqual(self.client.get(f"{WA}/recipients").status_code, 403)
-            self.assertEqual(self.client.post(f"{WA}/recipients", json={"name": "X", "phone": "9845066666"}).status_code, 403)
+            self.assertEqual(self.client.get(f"{WA}/contacts").status_code, 403)
+            self.assertEqual(self.client.post(f"{WA}/contacts", json={"name": "X", "phone": "9845066666"}).status_code, 403)
 
     def test_message_log_and_retry(self):
         self.add_lead()
@@ -253,24 +251,24 @@ class WhatsAppAlertTests(ApiTestBase, unittest.TestCase):
             self.assertEqual(self.client.post(f"{WA}/messages/{mid}/retry").status_code, 409)
 
     def test_test_send(self):
-        with Session(self.engine) as s:
-            rid = s.exec(select(WhatsAppRecipient.id).where(WhatsAppRecipient.name == "Owner")).one()
+        rid = self.owner_id
         with mock.patch.object(kwikengage.httpx, "post", return_value=httpx.Response(
                 200, json={"message_id": "abc"}, request=httpx.Request("POST", settings.KWIKENGAGE_BASE_URL))):
             with mock.patch.object(settings, "WHATSAPP_ALERTS_ENABLED", False), self.logged_in("admin"):
-                result = self.client.post(f"{WA}/test", json={"recipient_id": rid, "template": "visit"})
+                result = self.client.post(f"{WA}/contacts/{rid}/test", json={"template": "store_visit"})
         self.assertEqual(result.status_code, 200, result.text)
         self.assertEqual((result.json()["status"], result.json()["template_id"], result.json()["provider_message_id"]),
                          ("sent", "visit_tpl", "abc"))
         params = self.messages()[-1].parameters
         self.assertEqual((len(params), params[1], params[2]), (4, "Test lead, 9999999999", "HSR Layout"))
         with mock.patch.object(kwikengage.httpx, "post", side_effect=httpx.ConnectError("down")), self.logged_in("admin"):
-            failed = self.client.post(f"{WA}/test", json={"recipient_id": rid})
+            failed = self.client.post(f"{WA}/contacts/{rid}/test", json={})
         self.assertEqual(failed.json()["status"], "failed")              # tests are never retried
         self.assertEqual(self.messages()[-1].parameters, ["Test vendor", "10", "3", "7"])   # default: upload_summary
         with mock.patch.object(settings, "KWIKENGAGE_UPLOAD_SUMMARY_TEMPLATE_ID", ""), self.logged_in("admin"):
-            self.assertEqual(self.client.post(f"{WA}/test", json={"recipient_id": rid}).status_code, 400)
-            self.assertEqual(self.client.post(f"{WA}/test", json={"recipient_id": rid, "template": "lead"}).status_code, 422)
+            self.assertEqual(self.client.post(f"{WA}/contacts/{rid}/test", json={}).status_code, 400)
+            self.assertEqual(self.client.post(f"{WA}/contacts/{rid}/test", json={"template": "lead"}).status_code, 422)
+            self.assertEqual(self.client.post(f"{WA}/contacts/999/test", json={}).status_code, 404)
 
 
 if __name__ == "__main__":

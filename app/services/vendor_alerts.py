@@ -1,5 +1,5 @@
-"""WhatsApp alerts to vendors when a KOC -> Vendors lead (spin, whatsapp, wedding, wedding_planner) is
-assigned to them, and the vendors' WhatsApp numbers.
+"""WhatsApp alerts when a KOC -> Vendors lead (spin, whatsapp, wedding, wedding_planner) is assigned to
+a vendor. Who gets them and with which template: app/services/whatsapp_contacts.py.
 
 Assignments are mostly computed live (branch / area / sheet / partner rules: lead_crm.vendor_sets), not
 stored, so "newly assigned" is found by comparing them with a ledger, crm_vendor_lead_alerts: one row per
@@ -14,19 +14,22 @@ vendor_id) is what makes "never alert twice" hold, also with several server proc
   3. Right away, from the requests: an admin assigning a lead (PUT .../crm, POST .../vendors/{id}) or
      adding one: always alerts (unless that vendor was already alerted for the lead); an upload
      (import): the same 7-day / go-live rule as the scan.
-  Grouping: per vendor and per scan / upload, one lead -> the per-lead template, several -> one summary.
-  Each message goes to every active number of the vendor, through the existing outbox, worker, retries
+  Grouping: per vendor and per scan / upload, and per contact: the vendor's contacts (unless it is paused)
+  and the KOC contacts, each with the leads of its branches (spin leads have a branch; sheet leads have
+  none and match every contact). One lead -> the vendor_lead template (the contact's vendor_lead toggle),
+  several -> one summary (vendor_bulk template and toggle). Through the existing outbox, worker, retries
   and delivery tracking (app/services/whatsapp_alerts.py).
 
-VENDOR_ASSIGNMENT_ALERTS_ENABLED=false (the default) turns all of this off: the requests queue and record
-nothing, and the scan skips steps 1-2 (it still runs the store visit check of shared_lead_alerts). Turned
-on, a source that never started starts at the next scan (go-live then). A source that had started before
-keeps its go-live: assignments made while the setting was off are then new pairs, with the usual rules
-(automatic ones alert only for leads that arrived in the last NEW_LEAD_DAYS days).
+Both vendor templates off (crm_whatsapp_templates; before the row exists: VENDOR_ASSIGNMENT_ALERTS_ENABLED
+and the .env ids) turns all of this off: the requests queue and record nothing, and the scan skips steps
+1-2 (it still runs the store visit check of shared_lead_alerts). Turned on, a source that never started
+starts at the next scan (go-live then). A source that had started before keeps its go-live: assignments
+made while off are then new pairs, with the usual rules (automatic ones alert only for leads that arrived
+in the last NEW_LEAD_DAYS days).
 
-While WHATSAPP_ALERTS_ENABLED is false, the vendor's switch is off, it has no active number or the
-template id is not set, new pairs are still recorded (alerts_off, vendor_off, no_numbers, no_template):
-handled, and never sent later.
+While WHATSAPP_ALERTS_ENABLED is false, the vendor is paused, nobody qualifies or the template needed is
+off, new pairs are still recorded (alerts_off, vendor_off, no_numbers, no_template): handled, and never
+sent later.
 
 Arrived: spin = created_at (workflow row, or the CRM lead's "Received"); International / Wedding = the
 sheet's submitted time (first seen when blank); planner = first seen. "Seen" (for go-live): spin =
@@ -36,7 +39,7 @@ import logging
 import threading
 from collections import defaultdict
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Iterator
 
@@ -47,10 +50,9 @@ from sqlmodel import Session, col, select
 from app.core.config import settings
 from app.models.vendor import Vendor
 from app.models.whatsapp_alert import (
-    AlertState, MessageKind, RecipientType, VendorAlertBaseline, VendorAlertSetting, VendorLeadAlert,
-    VendorWhatsAppNumber, WhatsAppChangeLog, WhatsAppMessage,
+    AlertState, AlertType, MessageKind, VendorAlertBaseline, VendorLeadAlert, WhatsAppChangeLog, WhatsAppMessage,
 )
-from app.services import kwikengage, whatsapp_alerts
+from app.services import kwikengage, whatsapp_alerts, whatsapp_contacts
 
 logger = logging.getLogger(__name__)
 
@@ -78,27 +80,7 @@ def _naive(value: datetime | None) -> datetime | None:
     return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
 
 
-# ── Numbers, switches and the change log ───────────────────────────────
-def numbers(db: Session, vendor_id: int, active_only: bool = False) -> list[VendorWhatsAppNumber]:
-    query = select(VendorWhatsAppNumber).where(VendorWhatsAppNumber.vendor_id == vendor_id)
-    if active_only:
-        query = query.where(VendorWhatsAppNumber.is_active == True)  # noqa: E712
-    return list(db.exec(query.order_by(VendorWhatsAppNumber.name, VendorWhatsAppNumber.id)).all())
-
-
-def alerts_enabled(db: Session, vendor_id: int) -> bool:
-    setting = db.get(VendorAlertSetting, vendor_id)
-    return True if setting is None else setting.alerts_enabled
-
-
-def number_out(n) -> dict:
-    """An admin recipient or a vendor number, as the API and the change log show it."""
-    out = {"id": n.id, "name": n.name, "phone": n.phone_e164, "is_active": n.is_active}
-    if isinstance(n, VendorWhatsAppNumber):
-        out["vendor_id"] = n.vendor_id
-    return out
-
-
+# ── The change log (contacts, templates, vendor pauses) ────────────────
 def log_change(db: Session, *, kind: str, action: str, actor, number_id: int | None = None,
                vendor_id: int | None = None, before: dict | None = None, after: dict | None = None) -> None:
     """Add one change log row (not committed: it is saved with the change itself)."""
@@ -135,26 +117,6 @@ def sample_parameters(template: str, vendor_name: str) -> list[str]:
     return bulk_parameters(vendor_name, {"spin": 3, "wedding": 1})
 
 
-def send_test(db: Session, number: VendorWhatsAppNumber, vendor: Vendor, template: str, actor_user_id: int,
-              client=None) -> WhatsAppMessage:
-    """A sample alert to one vendor number, sent now (works while alerts are disabled). template: lead /
-    bulk (assignment alerts), upload_summary / visit (app/services/shared_lead_alerts.py). ValueError
-    when the template id is not set."""
-    if template in ("upload_summary", "visit"):
-        from app.services import shared_lead_alerts
-
-        template_id = shared_lead_alerts.template_id_for(template)
-        params = shared_lead_alerts.sample_parameters(template, vendor.name)
-    else:
-        template_id = (settings.KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID if template == "lead"
-                       else settings.KWIKENGAGE_VENDOR_BULK_TEMPLATE_ID)
-        if not template_id:
-            raise ValueError(f"KWIKENGAGE_VENDOR_{'LEAD' if template == 'lead' else 'BULK'}_TEMPLATE_ID is not set")
-        params = sample_parameters(template, vendor.name)
-    return whatsapp_alerts.send_now(db, number, template_id, params, actor_user_id, client=client,
-                                    recipient_type=RecipientType.VENDOR, vendor_id=vendor.id)
-
-
 # ── Leads: who they are and when they arrived ──────────────────────────
 @dataclass
 class LeadInfo:
@@ -164,6 +126,7 @@ class LeadInfo:
     city: str | None = None
     arrived: datetime | None = None      # for the 7-day rule (naive UTC)
     seen: datetime | None = None         # for go-live (naive UTC)
+    branch: str | None = None            # spin: the lead's branch (contacts' branch lists); sheets: none
 
 
 def _workflow_details(keys: list[str]) -> dict[str, tuple]:
@@ -209,7 +172,9 @@ def lead_infos(db: Session, source: str, keys, rows: list[tuple] | None = None) 
             key = str(row[0])
             if key in keys:
                 received = _naive(row[6]) if len(row) > 6 else None
-                out[key] = LeadInfo(key, city=row[1], arrived=received, seen=received)
+                branch = row[8] if len(row) > 8 and row[8] not in (None, "") else None
+                out[key] = LeadInfo(key, city=row[1], arrived=received, seen=received,
+                                    branch=None if branch is None else str(branch))
         crm = [k for k in out if not k.isdigit()]
         if crm:
             for lead in crm_spin_leads.active(db):
@@ -276,6 +241,12 @@ class Pair:
     how: str | None
     info: LeadInfo | None
     state: str | None = None
+    messages: list = field(default_factory=list)       # the messages covering this pair (_queue)
+    wanted: bool = False                               # a contact would get it, but its template is off
+
+    @property
+    def branch(self) -> str | None:
+        return self.info.branch if self.info is not None else None
 
 
 def _go_lives(db: Session) -> dict[str, datetime]:
@@ -283,63 +254,79 @@ def _go_lives(db: Session) -> dict[str, datetime]:
 
 
 def _decide(db: Session, pairs: list[Pair], manual: bool, now: datetime) -> dict[int, list[Pair]]:
-    """Set each pair's state; returns {vendor id: [pairs to send]}."""
+    """Old leads and alerts off get their state here; returns {vendor id: [the other pairs]} for _queue."""
     go_lives = _go_lives(db)
     to_send: dict[int, list[Pair]] = defaultdict(list)
-    vendor_ok: dict[int, str | None] = {}
     for pair in pairs:
         if not manual and _is_old(pair.info, go_lives.get(pair.source), now):
             pair.state = AlertState.OLD_LEAD
-            continue
-        if pair.vendor_id not in vendor_ok:
-            if not settings.WHATSAPP_ALERTS_ENABLED:
-                vendor_ok[pair.vendor_id] = AlertState.ALERTS_OFF
-            elif not alerts_enabled(db, pair.vendor_id):
-                vendor_ok[pair.vendor_id] = AlertState.VENDOR_OFF
-            elif not numbers(db, pair.vendor_id, active_only=True):
-                vendor_ok[pair.vendor_id] = AlertState.NO_NUMBERS
-            else:
-                vendor_ok[pair.vendor_id] = None
-        pair.state = vendor_ok[pair.vendor_id] or AlertState.ALERTED
-        if pair.state == AlertState.ALERTED:
+        elif not settings.WHATSAPP_ALERTS_ENABLED:
+            pair.state = AlertState.ALERTS_OFF
+        else:
             to_send[pair.vendor_id].append(pair)
     return to_send
 
 
-def _queue(db: Session, vendor_id: int, pairs: list[Pair], actor_user_id: int | None, now: datetime) -> list[WhatsAppMessage]:
-    """The messages for one vendor (added, not committed): per lead or the summary, to each active number.
-    [] (and the pairs become "no_template") when the template id is not set."""
-    vendor = db.get(Vendor, vendor_id)
-    targets = numbers(db, vendor_id, active_only=True)
-    common = {"recipient_type": RecipientType.VENDOR, "vendor_id": vendor_id, "actor_user_id": actor_user_id}
-    name = vendor.name if vendor is not None else str(vendor_id)
+def _message_values(name: str, pairs: list[Pair], now: datetime) -> dict:
+    """kind, source, lead fields and parameters: per lead (one pair) or the summary (several)."""
     if len(pairs) == 1:
         pair = pairs[0]
-        template_id = settings.KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID
-        values = {"kind": MessageKind.VENDOR_ASSIGNED, "source": pair.source, "lead_key": pair.lead_key,
-                  "lead_count": 1,
-                  "parameters": lead_parameters(name, pair.info or LeadInfo(pair.lead_key), pair.source, now)}
-    else:
-        per_source: dict[str, int] = {}
-        for s in SOURCES:
-            n = sum(p.source == s for p in pairs)
-            if n:
-                per_source[s] = n
-        template_id = settings.KWIKENGAGE_VENDOR_BULK_TEMPLATE_ID
-        values = {"kind": MessageKind.VENDOR_ASSIGNED_BULK, "lead_count": len(pairs),
-                  "source": next(iter(per_source)) if len(per_source) == 1 else "several",
-                  "parameters": bulk_parameters(name, per_source, now)}
-    if not template_id:
-        logger.warning("Vendor WhatsApp alert not queued: the vendor %s template id is not set",
-                       "per-lead" if len(pairs) == 1 else "summary")
-        for pair in pairs:
-            pair.state = AlertState.NO_TEMPLATE
-        return []
+        return {"kind": MessageKind.VENDOR_ASSIGNED, "source": pair.source, "lead_key": pair.lead_key,
+                "lead_count": 1,
+                "parameters": lead_parameters(name, pair.info or LeadInfo(pair.lead_key), pair.source, now)}
+    per_source: dict[str, int] = {}
+    for s in SOURCES:
+        n = sum(p.source == s for p in pairs)
+        if n:
+            per_source[s] = n
+    return {"kind": MessageKind.VENDOR_ASSIGNED_BULK, "lead_count": len(pairs),
+            "source": next(iter(per_source)) if len(per_source) == 1 else "several",
+            "parameters": bulk_parameters(name, per_source, now)}
+
+
+def _queue(db: Session, vendor_id: int, pairs: list[Pair], actor_user_id: int | None, now: datetime) -> list[WhatsAppMessage]:
+    """The messages for one vendor's new pairs (added, not committed). Each contact the alerts may go to
+    (whatsapp_contacts.for_vendor: the vendor's own unless paused, then KOC's) gets the pairs of its
+    branches: one -> per-lead (vendor_lead toggle and template), several -> the summary (vendor_bulk).
+    Sets every pair's state: alerted (a message covers it), no_template (a contact wanted it but the
+    template is off), vendor_off (the vendor is paused), else no_numbers."""
+    vendor = db.get(Vendor, vendor_id)
+    name = vendor.name if vendor is not None else str(vendor_id)
+    templates = {a: whatsapp_contacts.usable(db, a) for a in (AlertType.VENDOR_LEAD, AlertType.VENDOR_BULK)}
     messages = []
-    for number in targets:
-        message = whatsapp_alerts.new_message(number, now, template_id=template_id, **common, **values)
+    for contact in whatsapp_contacts.for_vendor(db, vendor_id):
+        mine = [p for p in pairs if whatsapp_contacts.branch_ok(contact, p.branch)]
+        if not mine:
+            continue
+        alert = AlertType.VENDOR_LEAD if len(mine) == 1 else AlertType.VENDOR_BULK
+        if not whatsapp_contacts.toggle(contact, alert):
+            continue
+        template = templates[alert]
+        if template is None:
+            for p in mine:
+                p.wanted = True
+            continue
+        values = _message_values(name, mine, now)
+        message = whatsapp_alerts.new_message(contact, now, template_id=template.template_id,
+                                              language=template.language,
+                                              recipient_type=whatsapp_contacts.recipient_type(contact),
+                                              vendor_id=vendor_id, actor_user_id=actor_user_id, **values)
         message.parameters = list(values["parameters"])
         messages.append(message)
+        for p in mine:
+            p.messages.append(message)
+    paused = whatsapp_contacts.is_paused(db, vendor_id)
+    for p in pairs:
+        if p.messages:
+            p.state = AlertState.ALERTED
+        elif p.wanted:
+            p.state = AlertState.NO_TEMPLATE
+        elif paused:
+            p.state = AlertState.VENDOR_OFF
+        else:
+            p.state = AlertState.NO_NUMBERS
+    if any(p.state == AlertState.NO_TEMPLATE for p in pairs):
+        logger.info("Vendor WhatsApp alert not queued for some contacts: the vendor_lead / vendor_bulk template is off")
     db.add_all(messages)
     return messages
 
@@ -376,20 +363,23 @@ def _save(db: Session, pairs: list[Pair], *, manual: bool, trigger: str, actor_u
     if not todo:
         return {}
     to_send = _decide(db, todo, manual, now)
-    first_message: dict[int, tuple[int | None, int]] = {}
     queued: dict[int, list[WhatsAppMessage]] = {}
     for vendor_id, vendor_pairs in to_send.items():
         queued[vendor_id] = _queue(db, vendor_id, vendor_pairs, actor_user_id, now)
-    if queued:
+    if any(queued.values()):
         db.flush()                                        # message ids
-        first_message = {vid: (msgs[0].id if msgs else None, len(msgs)) for vid, msgs in queued.items()}
+
+    def covering(p: Pair) -> tuple[int | None, int]:
+        """The ledger's message_id (the first message covering the pair) and message_count."""
+        return (p.messages[0].id, len(p.messages)) if p.messages else (None, 0)
+
     for p in fresh:
-        message_id, count = first_message.get(p.vendor_id, (None, 0)) if p.state == AlertState.ALERTED else (None, 0)
+        message_id, count = covering(p)
         db.add(VendorLeadAlert(source=p.source, lead_key=p.lead_key, vendor_id=p.vendor_id, state=p.state, how=p.how,
                                trigger=trigger, message_id=message_id, message_count=count,
                                actor_user_id=actor_user_id, created_at=now, updated_at=now))
     for p, row in upgrades:
-        message_id, count = first_message.get(p.vendor_id, (None, 0)) if p.state == AlertState.ALERTED else (None, 0)
+        message_id, count = covering(p)
         # Conditional, so a pair two requests alert at once is alerted by one of them only
         result = db.exec(update(VendorLeadAlert).where(VendorLeadAlert.id == row.id,
                                                        VendorLeadAlert.state != AlertState.ALERTED)
@@ -419,17 +409,24 @@ def _save_retrying(db: Session, make_pairs, **kwargs) -> dict[str, int]:
 
 
 # ── Entry points ───────────────────────────────────────────────────────
-def assignment_alerts_on() -> bool:
-    """VENDOR_ASSIGNMENT_ALERTS_ENABLED: vendor "new lead assigned" alerts at all."""
-    return bool(settings.VENDOR_ASSIGNMENT_ALERTS_ENABLED)
+def assignment_alerts_on(db: Session) -> bool:
+    """Vendor "new lead assigned" alerts at all: the vendor_lead or vendor_bulk template is on
+    (whatsapp_contacts; before its row exists: VENDOR_ASSIGNMENT_ALERTS_ENABLED and the .env id).
+    False when the templates can't be read: an alert problem must never fail an assignment."""
+    try:
+        return whatsapp_contacts.assignment_alerts_on(db)
+    except Exception:  # noqa: BLE001
+        db.rollback()
+        logger.exception("Vendor alerts: the templates could not be read; treated as off")
+        return False
 
 
 def on_assigned(db: Session, source: str, assigned: dict[str, list[tuple[int, str | None]]], *, manual: bool,
                 trigger: str, actor_user_id: int | None = None) -> dict[str, int]:
     """Leads just assigned in a request ({lead key: [(vendor id, how)]}). manual: an admin's own
     assignment, always alerted; otherwise (uploads) the 7-day / go-live rule. Never raises: an alert
-    problem must not fail the assignment. Nothing while VENDOR_ASSIGNMENT_ALERTS_ENABLED is false."""
-    if not assignment_alerts_on() or source not in SOURCES or not any(assigned.values()):
+    problem must not fail the assignment. Nothing while both vendor templates are off."""
+    if source not in SOURCES or not any(assigned.values()) or not assignment_alerts_on(db):
         return {}
     try:
         now = utcnow()
@@ -454,7 +451,7 @@ def on_new_leads(db: Session, source: str, keys, *, trigger: str, actor_user_id:
     """Leads just added or uploaded: their vendors now (automatic, manual or partner). Uploads: the
     7-day / go-live rule; manual (one lead added by an admin): always."""
     keys = {str(k) for k in keys}
-    if not assignment_alerts_on() or source not in SOURCES or not keys:
+    if source not in SOURCES or not keys or not assignment_alerts_on(db):
         return {}
     try:
         entries = current_entries(db, source)
@@ -515,8 +512,8 @@ def _scan(db: Session) -> dict[str, dict]:
     result: dict[str, dict] = {}
     started = {b.source for b in db.exec(select(VendorAlertBaseline))}
     new: list[Pair] = []
-    # VENDOR_ASSIGNMENT_ALERTS_ENABLED=false: no assignment is looked at (only the store visits below)
-    for source in SOURCES if assignment_alerts_on() else ():
+    # Both vendor templates off: no assignment is looked at (only the store visits below)
+    for source in SOURCES if assignment_alerts_on(db) else ():
         # One source failing (e.g. crm_vendor_lead_alerts still in an older shape: its migration not
         # run) is logged and skipped: the other sources and the store visits below still run
         try:

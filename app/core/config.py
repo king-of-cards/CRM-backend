@@ -125,14 +125,16 @@ class Settings(BaseSettings):
     WHATSAPP_ALERTS_ENABLED: bool = False
     KWIKENGAGE_BASE_URL: str = "https://api.kwikengage.ai/send-message/v2"
     KWIKENGAGE_API_KEY: str = ""   # secret: only in .env, never in Git
-    # Approved template ids (parameter order: app/services/shared_lead_alerts.py, vendor_alerts.py).
-    # Admins + the vendor, on every Vendor -> KOC / Dhruva -> KOC upload and single add: {{1}} vendor (or
+    # Approved template ids (parameter order: app/services/whatsapp_contacts.PARAMETERS). These and the
+    # language only SEED crm_whatsapp_templates at the first start (a missing row); then the app's
+    # templates count (app/services/whatsapp_contacts.py). Who gets them: the contacts, in the app.
+    # Upload summary, on every Vendor -> KOC / Dhruva -> KOC upload and single add: {{1}} vendor (or
     # "Dhruva") {{2}} leads shared {{3}} already with KOC {{4}} uploaded to the CRM
     KWIKENGAGE_UPLOAD_SUMMARY_TEMPLATE_ID: str = ""
-    # Admins + the vendor, when a shared lead's phone spins at a store: {{1}} vendor (or "Dhruva")
+    # Store visit, when a shared lead's phone spins at a store: {{1}} vendor (or "Dhruva")
     # {{2}} "<lead name>, <phone>" {{3}} branch {{4}} visit date
     KWIKENGAGE_VISIT_TEMPLATE_ID: str = ""
-    # Vendors, when a KOC -> Vendors lead is assigned to them. Per lead: {{1}} vendor {{2}} lead name
+    # When a KOC -> Vendors lead is assigned to a vendor. Per lead: {{1}} vendor {{2}} lead name
     # {{3}} phone {{4}} city {{5}} source {{6}} date. Summary: {{1}} date {{2}} vendor {{3}} number of
     # leads {{4}} per source (e.g. "Spin 3, Wedding 1")
     KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID: str = ""
@@ -147,8 +149,8 @@ class Settings(BaseSettings):
     # this often, and after each sheet sync; 0 = off: only the manual assignments and uploads alert
     # (app/services/vendor_alerts.py, shared_lead_alerts.py)
     VENDOR_ALERT_SCAN_SECONDS: int = Field(default=120, ge=0)
-    # Vendor "new lead assigned" alerts (app/services/vendor_alerts.py). false = none are queued, the scan
-    # doesn't look for new assignments (store visits still run) and their templates aren't needed
+    # Seeds the vendor_lead / vendor_bulk templates on (with their ids) or off at the first start; then
+    # they are switched in the app. Both off = no vendor "new lead assigned" alerts at all (vendor_alerts.py)
     VENDOR_ASSIGNMENT_ALERTS_ENABLED: bool = False
     # Secret part of the delivery webhook URL given to KwikEngage:
     #   https://<your domain>/api/v1/whatsapp-alerts/webhook/delivery?token=<this>

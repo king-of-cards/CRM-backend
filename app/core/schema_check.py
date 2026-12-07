@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 MIGRATIONS = {
     "crm_whatsapp_messages": "migrations/2026-12-04_vendor_whatsapp.sql",
     "crm_vendor_lead_alerts": "migrations/2026-12-07_vendor_lead_alerts_fix.sql",
+    "crm_whatsapp_contacts": "migrations/2026-12-08_whatsapp_contacts_templates.sql",
+    "crm_whatsapp_templates": "migrations/2026-12-08_whatsapp_contacts_templates.sql",
 }
 
 _complete: set[tuple[int, str]] = set()     # (engine, table) found complete

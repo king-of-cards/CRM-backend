@@ -24,6 +24,6 @@ from app.models.assignment_rule import (  # noqa: F401
 from app.models.upload_already_known import UploadAlreadyKnown  # noqa: F401
 from app.models.whatsapp_alert import (  # noqa: F401
     StoreVisitAlert, VendorAlertBaseline, VendorAlertSetting, VendorLeadAlert, VendorWhatsAppNumber, WhatsAppChangeLog,
-    WhatsAppMessage, WhatsAppRecipient, WhatsAppWebhookEvent,
+    WhatsAppContact, WhatsAppMessage, WhatsAppRecipient, WhatsAppTemplate, WhatsAppWebhookEvent,
 )
 

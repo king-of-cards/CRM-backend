@@ -1,24 +1,26 @@
-"""WhatsApp alerts (KwikEngage): the admin recipient list, the vendors' numbers and alert switches,
-the change log, the message log, retry and test sends.
+"""WhatsApp alerts (KwikEngage): the templates, the contacts, vendor pauses, the change log, the message
+log, retry and test sends.
 
 Admins manage everything; view-only logins read (and get the central 403 on writes); vendor and
-Dhruva logins get 403. How alerts are queued and sent: app/services/whatsapp_alerts.py (the outbox),
-app/services/shared_lead_alerts.py (upload summaries and store visits, to admins and the vendor) and
-app/services/vendor_alerts.py (vendors, when KOC -> Vendors leads are assigned to them).
-Every change to a number or a switch, and every test send, is logged (GET /log) with before / after.
+Dhruva logins get 403. Who gets which alert: app/services/whatsapp_contacts.py. How alerts are queued and
+sent: app/services/whatsapp_alerts.py (the outbox), app/services/shared_lead_alerts.py (upload summaries
+and store visits) and app/services/vendor_alerts.py (KOC -> Vendors leads assigned to a vendor).
+Every change to a contact, a template or a vendor pause, and every test send, is logged (GET /log) with
+before / after.
 
-Paths (prefix /api/v1/whatsapp-alerts): status, recipients (GET, POST), recipients/{id} (PATCH,
-DELETE), messages (GET), messages/{id}/retry (POST), test (POST), vendors (GET),
-vendors/{vendor_id}/numbers (GET, POST), vendors/{vendor_id}/alerts (PUT), vendor-numbers/{id}
-(PATCH, DELETE), vendor-numbers/{id}/test (POST), log (GET), vendor-lead-alerts (GET),
-store-visit-alerts (GET).
+Paths (prefix /api/v1/whatsapp-alerts): status, templates (GET), templates/{alert_type} (PATCH),
+templates/{alert_type}/test (POST), contacts (GET, POST), contacts/{id} (PATCH, DELETE),
+contacts/{id}/test (POST), vendors (GET), vendors/{vendor_id}/paused (PUT), messages (GET),
+messages/{id}/retry (POST), log (GET), vendor-lead-alerts (GET), store-visit-alerts (GET).
+(Before 2026-12-08: recipients, test, vendors/{id}/numbers, vendors/{id}/alerts, vendor-numbers/{id}:
+removed, replaced by contacts and vendors/{id}/paused.)
 
 A table still in an older shape (its migration not run yet) gives a 503 naming the migration instead of
 a 500 (app/core/schema_check.py); GET /status still answers, with schema_problems.
 """
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Query, Response, status
+from fastapi import APIRouter, HTTPException, Path, Query, Response, status
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
@@ -26,91 +28,46 @@ from sqlmodel import select
 from app.api.deps import AdminUser, DbSession, PageSize, ReadAdmin
 from app.core import schema_check
 from app.core.config import settings
+from app.models.branch import Branch
 from app.models.vendor import Vendor
 from app.models.whatsapp_alert import (
-    MessageStatus, RecipientCreate, RecipientUpdate, SendTestBody, StoreVisitAlert, VendorAlertSetting,
-    VendorAlertsSwitch,
-    VendorLeadAlert, VendorNumberCreate, VendorNumberUpdate, VendorTestBody, VendorWhatsAppNumber,
-    WhatsAppChangeLog, WhatsAppMessage, WhatsAppRecipient,
+    ContactCreate, ContactTestBody, ContactUpdate, MessageStatus, StoreVisitAlert, TemplateTestBody,
+    TemplateUpdate, VendorAlertSetting, VendorLeadAlert, VendorPause, WhatsAppChangeLog, WhatsAppContact,
+    WhatsAppMessage, WhatsAppTemplate,
 )
-from app.services import phones, shared_lead_alerts, vendor_alerts, whatsapp_alerts
+from app.services import phones, shared_lead_alerts, vendor_alerts, whatsapp_alerts, whatsapp_contacts
 
 router = APIRouter(prefix="/whatsapp-alerts", tags=["whatsapp alerts"])
 
-DUPLICATE_PHONE = "This number is already on the list"
-DUPLICATE_VENDOR_PHONE = "This vendor already has this number"
-ADMIN_NUMBER, VENDOR_NUMBER, VENDOR_ALERTS = "admin_number", "vendor_number", "vendor_alerts"
-MSG, LEDGER = "crm_whatsapp_messages", "crm_vendor_lead_alerts"      # schema_check.require
+CONTACT, TEMPLATE, VENDOR_PAUSED = "contact", "template", "vendor_paused"       # change log kinds
+MSG, LEDGER = "crm_whatsapp_messages", "crm_vendor_lead_alerts"                # schema_check.require
+CONTACTS, TEMPLATES = "crm_whatsapp_contacts", "crm_whatsapp_templates"
+DUPLICATE_KOC = "This number is already a KOC contact"
+DUPLICATE_VENDOR = "This vendor already has this number"
+AlertTypePath = Literal["upload_summary", "store_visit", "vendor_lead", "vendor_bulk"]
+
+
+def _422(field: str, message: str) -> HTTPException:
+    return HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, [{"field": field, "message": message}])
 
 
 def _phone_or_422(raw: str) -> str:
     phone = phones.normalize(raw)
     if phone.e164 is None:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
-                            [{"field": "phone", "message": phone.error or "Not a valid phone number"}])
+        raise _422("phone", phone.error or "Not a valid phone number")
     return phone.e164
 
 
-def _recipient_out(r: WhatsAppRecipient) -> dict:
-    return {"id": r.id, "name": r.name, "phone": r.phone_e164, "is_active": r.is_active}
+def _api_key_or_400() -> None:
+    if not settings.KWIKENGAGE_API_KEY:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "KWIKENGAGE_API_KEY is not set")
 
 
-def _recipient_or_404(db, recipient_id: int) -> WhatsAppRecipient:
-    recipient = db.get(WhatsAppRecipient, recipient_id)
-    if recipient is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Recipient not found")
-    return recipient
-
-
-def _save_number(db, number, kind: str, action: str | None, actor, before: dict | None) -> dict:
-    """Save an admin recipient or a vendor number with its change log row, in one commit. action None:
-    nothing changed (nothing logged). 409 when the number is already on that list."""
-    db.add(number)
-    try:
-        db.flush()
-        if action is not None:
-            vendor_alerts.log_change(db, kind=kind, action=action, actor=actor, number_id=number.id,
-                                     vendor_id=getattr(number, "vendor_id", None), before=before,
-                                     after=vendor_alerts.number_out(number))
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(status.HTTP_409_CONFLICT,
-                            DUPLICATE_PHONE if kind == ADMIN_NUMBER else DUPLICATE_VENDOR_PHONE) from None
-    db.refresh(number)
-    return vendor_alerts.number_out(number)
-
-
-def _edit(number, body, user) -> tuple[str | None, dict]:
-    """Apply a PATCH body (only the fields sent). Returns (log action or None, before values):
-    paused / resumed when only the on/off switch changed, edited otherwise."""
-    before = vendor_alerts.number_out(number)
-    sent = body.model_fields_set
-    if "name" in sent and body.name is not None:
-        number.name = body.name
-    if "phone" in sent and body.phone is not None:
-        number.phone_e164 = _phone_or_422(body.phone)
-    if "is_active" in sent and body.is_active is not None:
-        number.is_active = body.is_active
-    after = vendor_alerts.number_out(number)
-    if after == before:
-        return None, before
-    number.updated_at = whatsapp_alerts.utcnow()
-    if hasattr(number, "updated_by"):
-        number.updated_by = user.id
-    changed = {k for k in after if after[k] != before[k]}
-    if changed == {"is_active"}:
-        return ("resumed" if number.is_active else "paused"), before
-    return "edited", before
-
-
-def _log_test(db, kind: str, number, user, template: str, message: WhatsAppMessage) -> None:
-    vendor_alerts.log_change(db, kind=kind, action="test", actor=user, number_id=number.id,
-                             vendor_id=getattr(number, "vendor_id", None), before=None,
-                             after={**vendor_alerts.number_out(number), "template": template,
-                                    "message_id": message.id, "status": whatsapp_alerts.display_status(message),
-                                    "error": message.last_error})
-    db.commit()
+def _vendor_or_404(db, vendor_id: int) -> Vendor:
+    vendor = db.get(Vendor, vendor_id)
+    if vendor is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Vendor not found")
+    return vendor
 
 
 # ── Status ─────────────────────────────────────────────────────────────
@@ -118,9 +75,10 @@ def _log_test(db, kind: str, number, user, template: str, message: WhatsAppMessa
 def get_status(db: DbSession, _: ReadAdmin):
     """Is everything set up? (The API key itself is never returned.) schema_problems: {table: the
     columns it lacks, with the migration to run}; while crm_whatsapp_messages has some, the message
-    counts are null."""
+    counts are null. contacts_not_moved: the old number lists have rows but there are no contacts yet
+    (migrations/2026-12-08_whatsapp_contacts_templates.sql not run)."""
     problems = {name: {"missing_columns": missing, "fix": schema_check.hint(name)}
-                for name in (MSG, LEDGER)
+                for name in (MSG, LEDGER, CONTACTS, TEMPLATES)
                 if (missing := schema_check.missing_columns(db.get_bind(), name))}
     pending = failed = None
     if MSG not in problems:
@@ -128,30 +86,27 @@ def get_status(db: DbSession, _: ReadAdmin):
                           .where(WhatsAppMessage.status == MessageStatus.PENDING)).one()
         failed = db.exec(select(func.count()).select_from(WhatsAppMessage)
                          .where(WhatsAppMessage.status == MessageStatus.FAILED)).one()
+    active = select(func.count()).select_from(WhatsAppContact).where(WhatsAppContact.is_active == True)  # noqa: E712
+    assignment_on = vendor_alerts.assignment_alerts_on(db)
     return {
         "schema_problems": problems,
         "enabled": settings.WHATSAPP_ALERTS_ENABLED,
         "api_key_set": bool(settings.KWIKENGAGE_API_KEY),
-        "upload_summary_template_id": settings.KWIKENGAGE_UPLOAD_SUMMARY_TEMPLATE_ID or None,
-        "visit_template_id": settings.KWIKENGAGE_VISIT_TEMPLATE_ID or None,
-        "language": settings.KWIKENGAGE_TEMPLATE_LANGUAGE,
         "phone_format": settings.KWIKENGAGE_PHONE_FORMAT,
         "worker_seconds": settings.WHATSAPP_WORKER_SECONDS,
-        "active_recipients": len(whatsapp_alerts.active_recipients(db)),
+        "templates": whatsapp_contacts.templates_out(db),
+        "active_koc_contacts": db.exec(active.where(WhatsAppContact.vendor_id == None)).one(),  # noqa: E711
+        "active_vendor_contacts": db.exec(active.where(WhatsAppContact.vendor_id != None)).one(),  # noqa: E711
+        "vendors_paused": len(whatsapp_contacts.paused_vendors(db)),
+        "contacts_not_moved": whatsapp_contacts.legacy_not_moved(db),
         "pending_messages": pending,
         "failed_messages": failed,
-        # Alerts to vendors (app/services/vendor_alerts.py): off = nothing queued or scanned, and the two
-        # templates below are not needed
-        "vendor_assignment_alerts_enabled": vendor_alerts.assignment_alerts_on(),
-        "vendor_templates_required": vendor_alerts.assignment_alerts_on(),
-        "vendor_lead_template_id": settings.KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID or None,
-        "vendor_bulk_template_id": settings.KWIKENGAGE_VENDOR_BULK_TEMPLATE_ID or None,
+        # Alerts when leads are assigned to vendors (app/services/vendor_alerts.py): on = the vendor_lead
+        # or vendor_bulk template is on; off = nothing queued or scanned
+        "vendor_assignment_alerts_enabled": assignment_on,
+        "vendor_templates_required": assignment_on,
         "vendor_scan_seconds": settings.VENDOR_ALERT_SCAN_SECONDS,
         "vendor_new_lead_days": vendor_alerts.NEW_LEAD_DAYS,
-        "active_vendor_numbers": db.exec(select(func.count()).select_from(VendorWhatsAppNumber)
-                                         .where(VendorWhatsAppNumber.is_active == True)).one(),  # noqa: E712
-        "vendors_alerts_off": db.exec(select(func.count()).select_from(VendorAlertSetting)
-                                      .where(VendorAlertSetting.alerts_enabled == False)).one(),  # noqa: E712
         "vendor_alerts_started": vendor_alerts.baselines(db),
         # Store visits of shared leads (app/services/shared_lead_alerts.py)
         "store_visit_alerts_started": whatsapp_alerts.iso(shared_lead_alerts.go_live(db)),
@@ -159,40 +114,267 @@ def get_status(db: DbSession, _: ReadAdmin):
     }
 
 
-# ── Recipients ─────────────────────────────────────────────────────────
-@router.get("/recipients")
-def list_recipients(db: DbSession, _: ReadAdmin):
-    rows = db.exec(select(WhatsAppRecipient).order_by(WhatsAppRecipient.name, WhatsAppRecipient.id)).all()
-    return [_recipient_out(r) for r in rows]
+# ── Templates ──────────────────────────────────────────────────────────
+def _template_values(t) -> dict:
+    return {"alert_type": t.alert_type, "template_id": t.template_id or None, "language": t.language,
+            "enabled": t.enabled}
 
 
-@router.post("/recipients", status_code=status.HTTP_201_CREATED)
-def add_recipient(body: RecipientCreate, db: DbSession, user: AdminUser):
-    """409 if the number is already on the list (in any format). Logged (action added)."""
+@router.get("/templates")
+def list_templates(db: DbSession, _: ReadAdmin):
+    """One per alert type: KwikEngage template id, language, on / off, ready (on and has an id), source
+    (table, or env while its row is missing) and the parameters the code fills (read-only)."""
+    return whatsapp_contacts.templates_out(db)
+
+
+@router.patch("/templates/{alert_type}")
+def update_template(body: TemplateUpdate, db: DbSession, user: AdminUser,
+                    alert_type: AlertTypePath = Path(...)):
+    """Only the fields sent change: template_id, language, enabled (off = nothing queued for this alert;
+    queued messages are still sent). 422 when it would be on without an id. Logged with before / after
+    (paused / resumed when only enabled changed, edited otherwise)."""
+    schema_check.require(db, TEMPLATES)
+    row = db.get(WhatsAppTemplate, alert_type)
+    current = whatsapp_contacts.template(db, alert_type)
+    before = _template_values(current)
+    if row is None:                                      # not seeded yet: start from the .env values
+        row = WhatsAppTemplate(alert_type=alert_type, template_id=current.template_id, language=current.language,
+                               enabled=current.enabled, updated_at=whatsapp_alerts.utcnow())
+    sent = body.model_fields_set
+    if "template_id" in sent:
+        row.template_id = (body.template_id or "").strip()
+    if "language" in sent and body.language is not None:
+        row.language = body.language.strip()
+    if "enabled" in sent and body.enabled is not None:
+        row.enabled = body.enabled
+    if row.enabled and not row.template_id:
+        raise _422("template_id", "Set the KwikEngage template id before turning this alert on")
+    after = _template_values(whatsapp_contacts._from_row(row))
+    if after != before or db.get(WhatsAppTemplate, alert_type) is None:
+        row.updated_by, row.updated_at = user.id, whatsapp_alerts.utcnow()
+        db.add(row)
+        changed = {k for k in after if after[k] != before[k]}
+        if changed:
+            action = ("resumed" if row.enabled else "paused") if changed == {"enabled"} else "edited"
+            vendor_alerts.log_change(db, kind=TEMPLATE, action=action, actor=user, before=before, after=after)
+        db.commit()
+        db.refresh(row)
+    return whatsapp_contacts.template_out(whatsapp_contacts._from_row(row), row)
+
+
+@router.post("/templates/{alert_type}/test")
+def test_template(body: TemplateTestBody, db: DbSession, user: AdminUser, alert_type: AlertTypePath = Path(...)):
+    """Sends a sample of this template to one contact now and returns the result, including KwikEngage's
+    answer. Works while the template is off or WHATSAPP_ALERTS_ENABLED is false. 400 if the API key or
+    the template id is not set."""
+    return _test(db, _contact_or_404(db, body.contact_id), alert_type, user)
+
+
+# ── Contacts ───────────────────────────────────────────────────────────
+def _contact_or_404(db, contact_id: int) -> WhatsAppContact:
+    contact = db.get(WhatsAppContact, contact_id)
+    if contact is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Contact not found")
+    return contact
+
+
+def _check_vendor(db, vendor_id: int | None) -> None:
+    if vendor_id is not None and db.get(Vendor, vendor_id) is None:
+        raise _422("vendor_id", "No such vendor")
+
+
+def _branch_ids(db, all_branches: bool, branch_ids: list[str]) -> list[str]:
+    """The branch list to store: [] for all branches; otherwise known Branches page ids (422 if empty or
+    unknown), as strings, without repeats."""
+    if all_branches:
+        return []
+    out: list[str] = []
+    for raw in branch_ids:
+        value = str(raw).strip()
+        if not value.isdigit() or db.get(Branch, int(value)) is None:
+            raise _422("branch_ids", f"No such branch: {raw}")
+        if str(int(value)) not in out:
+            out.append(str(int(value)))
+    if not out:
+        raise _422("branch_ids", "Pick at least one branch, or all branches")
+    return out
+
+
+def _save_contact(db, contact: WhatsAppContact, action: str | None, user, before: dict | None) -> dict:
+    """Save a contact with its change log row, in one commit (action None: nothing changed, nothing
+    logged). 409 when its owner (KOC or the vendor) already has the number."""
+    db.add(contact)
+    try:
+        db.flush()
+        if action is not None:
+            vendor_alerts.log_change(db, kind=CONTACT, action=action, actor=user, number_id=contact.id,
+                                     vendor_id=contact.vendor_id, before=before,
+                                     after=whatsapp_contacts.log_values(contact))
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            DUPLICATE_KOC if contact.vendor_id is None else DUPLICATE_VENDOR) from None
+    db.refresh(contact)
+    return whatsapp_contacts.contact_out(contact, whatsapp_contacts.vendor_names(db))
+
+
+@router.get("/contacts")
+def list_contacts(
+    db: DbSession,
+    _: ReadAdmin,
+    vendor_id: int | None = Query(None, description="This vendor's contacts"),
+    koc: bool | None = Query(None, description="true: KOC / admin contacts only; false: vendor contacts only"),
+    active: bool | None = None,
+):
+    """KOC contacts first, then vendor contacts by vendor; each by name."""
+    schema_check.require(db, CONTACTS)
+    query = select(WhatsAppContact)
+    if vendor_id is not None:
+        query = query.where(WhatsAppContact.vendor_id == vendor_id)
+    if koc is True:
+        query = query.where(WhatsAppContact.vendor_id == None)  # noqa: E711
+    elif koc is False:
+        query = query.where(WhatsAppContact.vendor_id != None)  # noqa: E711
+    if active is not None:
+        query = query.where(WhatsAppContact.is_active == active)
+    names = whatsapp_contacts.vendor_names(db)
+    rows = sorted(db.exec(query).all(), key=lambda c: (c.vendor_id is not None, (names.get(c.vendor_id) or "").lower(),
+                                                       c.vendor_id or 0, c.name.lower(), c.id))
+    return [whatsapp_contacts.contact_out(c, names) for c in rows]
+
+
+@router.post("/contacts", status_code=status.HTTP_201_CREATED)
+def add_contact(body: ContactCreate, db: DbSession, user: AdminUser):
+    """vendor_id null = a KOC / admin contact. 409 if its owner already has the number (in any format);
+    a KOC contact and a vendor's may share one. Toggles not sent: KOC upload_summary + store_visit;
+    vendor contacts all four. Applies at once. Logged (action added)."""
+    schema_check.require(db, CONTACTS)
+    _check_vendor(db, body.vendor_id)
     now = whatsapp_alerts.utcnow()
-    return _save_number(db, WhatsAppRecipient(name=body.name, phone_e164=_phone_or_422(body.phone),
-                                              is_active=body.is_active, created_at=now, updated_at=now),
-                        ADMIN_NUMBER, "added", user, None)
+    contact = WhatsAppContact(name=body.name, phone_e164=_phone_or_422(body.phone), vendor_id=body.vendor_id,
+                              owner_key=whatsapp_contacts.owner_key(body.vendor_id), all_branches=body.all_branches,
+                              branch_ids=_branch_ids(db, body.all_branches, body.branch_ids),
+                              is_active=body.is_active, created_by=user.id, created_at=now, updated_by=user.id,
+                              updated_at=now)
+    toggles = dict(whatsapp_contacts.DEFAULT_TOGGLES[whatsapp_contacts.KOC_OWNER if body.vendor_id is None else "vendor"])
+    if body.alerts is not None:
+        toggles.update({a: v for a, v in body.alerts.model_dump(exclude_none=True).items()})
+    for alert, value in toggles.items():
+        whatsapp_contacts.set_toggle(contact, alert, value)
+    return _save_contact(db, contact, "added", user, None)
 
 
-@router.patch("/recipients/{recipient_id}")
-def update_recipient(recipient_id: int, body: RecipientUpdate, db: DbSession, user: AdminUser):
-    """Only the fields sent change: name, phone, is_active (false = paused: kept, no alerts).
-    Logged with before / after (paused / resumed / edited); nothing changed = nothing logged."""
-    recipient = _recipient_or_404(db, recipient_id)
-    action, before = _edit(recipient, body, user)
-    return _save_number(db, recipient, ADMIN_NUMBER, action, user, before)
+@router.patch("/contacts/{contact_id}")
+def update_contact(contact_id: int, body: ContactUpdate, db: DbSession, user: AdminUser):
+    """Only the fields sent change: name, phone, vendor_id (null = KOC), all_branches, branch_ids,
+    is_active (false = paused: kept, gets nothing), alerts (only the toggles sent). Logged with before /
+    after: paused / resumed when only is_active changed, edited otherwise; nothing changed, nothing
+    logged."""
+    schema_check.require(db, CONTACTS)
+    contact = _contact_or_404(db, contact_id)
+    before = whatsapp_contacts.log_values(contact)
+    sent = body.model_fields_set
+    if "name" in sent and body.name is not None:
+        contact.name = body.name
+    if "phone" in sent and body.phone is not None:
+        contact.phone_e164 = _phone_or_422(body.phone)
+    if "vendor_id" in sent:
+        _check_vendor(db, body.vendor_id)
+        contact.vendor_id = body.vendor_id
+        contact.owner_key = whatsapp_contacts.owner_key(body.vendor_id)
+    if "is_active" in sent and body.is_active is not None:
+        contact.is_active = body.is_active
+    if sent & {"all_branches", "branch_ids"}:
+        all_branches = contact.all_branches if body.all_branches is None else body.all_branches
+        ids = body.branch_ids if body.branch_ids is not None else list(contact.branch_ids or [])
+        contact.branch_ids = _branch_ids(db, all_branches, ids)
+        contact.all_branches = all_branches
+    if body.alerts is not None:
+        for alert, value in body.alerts.model_dump(exclude_none=True).items():
+            whatsapp_contacts.set_toggle(contact, alert, value)
+    after = whatsapp_contacts.log_values(contact)
+    if after == before:
+        return whatsapp_contacts.contact_out(contact, whatsapp_contacts.vendor_names(db))
+    contact.updated_by, contact.updated_at = user.id, whatsapp_alerts.utcnow()
+    changed = {k for k in after if after[k] != before[k]}
+    action = ("resumed" if contact.is_active else "paused") if changed == {"is_active"} else "edited"
+    return _save_contact(db, contact, action, user, before)
 
 
-@router.delete("/recipients/{recipient_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_recipient(recipient_id: int, db: DbSession, user: AdminUser):
-    """Messages already queued for this number are still sent; the log keeps its name and number."""
-    recipient = _recipient_or_404(db, recipient_id)
-    vendor_alerts.log_change(db, kind=ADMIN_NUMBER, action="removed", actor=user, number_id=recipient.id,
-                             before=vendor_alerts.number_out(recipient))
-    db.delete(recipient)
+@router.delete("/contacts/{contact_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_contact(contact_id: int, db: DbSession, user: AdminUser):
+    """Messages already queued for it are still sent; the log keeps its values."""
+    schema_check.require(db, CONTACTS)
+    contact = _contact_or_404(db, contact_id)
+    vendor_alerts.log_change(db, kind=CONTACT, action="removed", actor=user, number_id=contact.id,
+                             vendor_id=contact.vendor_id, before=whatsapp_contacts.log_values(contact))
+    db.delete(contact)
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/contacts/{contact_id}/test")
+def test_contact(contact_id: int, body: ContactTestBody, db: DbSession, user: AdminUser):
+    """Sends a sample of one alert's template (upload_summary default, store_visit, vendor_lead,
+    vendor_bulk) to this contact now. Works while it is paused, the template off or
+    WHATSAPP_ALERTS_ENABLED false. 400 if the API key or the template id is not set."""
+    return _test(db, _contact_or_404(db, contact_id), body.template, user)
+
+
+def _test(db, contact: WhatsAppContact, alert_type: str, user) -> dict:
+    schema_check.require(db, MSG)
+    _api_key_or_400()
+    try:
+        message = whatsapp_contacts.send_test(db, contact, alert_type, user.id)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+    vendor_alerts.log_change(db, kind=CONTACT, action="test", actor=user, number_id=contact.id,
+                             vendor_id=contact.vendor_id, before=None,
+                             after={**whatsapp_contacts.log_values(contact), "template": alert_type,
+                                    "message_id": message.id, "status": whatsapp_alerts.display_status(message),
+                                    "error": message.last_error})
+    db.commit()
+    return whatsapp_alerts.serialize(message)
+
+
+# ── Vendors: paused ────────────────────────────────────────────────────
+@router.get("/vendors")
+def list_vendors(db: DbSession, _: ReadAdmin):
+    """Every vendor (active first, then by name) with paused and its contacts (all / active)."""
+    vendors = db.exec(select(Vendor).order_by(Vendor.is_active.desc(), Vendor.name)).all()
+    paused = whatsapp_contacts.paused_vendors(db)
+    counts: dict[int, list[int]] = {}
+    for vid, active in db.exec(select(WhatsAppContact.vendor_id, WhatsAppContact.is_active)
+                               .where(WhatsAppContact.vendor_id != None)):  # noqa: E711
+        c = counts.setdefault(vid, [0, 0])
+        c[0] += 1
+        c[1] += bool(active)
+    return [{"vendor_id": v.id, "vendor_name": v.name, "vendor_active": v.is_active, "paused": v.id in paused,
+             "contacts": counts.get(v.id, [0, 0])[0], "active_contacts": counts.get(v.id, [0, 0])[1]}
+            for v in vendors]
+
+
+@router.put("/vendors/{vendor_id}/paused")
+def set_vendor_paused(vendor_id: int, body: VendorPause, db: DbSession, user: AdminUser):
+    """Paused: none of the vendor's contacts gets any alert (KOC contacts still do); their toggles are
+    kept, and apply again when unpaused. Leads assigned meanwhile are recorded as vendor_off when nobody
+    else gets them, and not sent later. Logged when it changes (paused / unpaused)."""
+    _vendor_or_404(db, vendor_id)
+    setting = db.get(VendorAlertSetting, vendor_id)
+    was = setting is not None and not setting.alerts_enabled
+    if was != body.paused:
+        now = whatsapp_alerts.utcnow()
+        if setting is None:
+            setting = VendorAlertSetting(vendor_id=vendor_id, alerts_enabled=True, updated_by=user.id, updated_at=now)
+        setting.alerts_enabled = not body.paused
+        setting.updated_by, setting.updated_at = user.id, now
+        db.add(setting)
+        vendor_alerts.log_change(db, kind=VENDOR_PAUSED, action="paused" if body.paused else "unpaused",
+                                 actor=user, vendor_id=vendor_id, before={"paused": was},
+                                 after={"paused": body.paused})
+        db.commit()
+    return {"vendor_id": vendor_id, "paused": body.paused}
 
 
 # ── Message log ────────────────────────────────────────────────────────
@@ -201,7 +383,7 @@ def list_messages(
     db: DbSession,
     _: ReadAdmin,
     status_: Literal["pending", "sending", "sent", "failed"] | None = Query(None, alias="status"),
-    recipient_type: Literal["admin", "vendor"] | None = Query(None, description="admin: the admin list; vendor: vendors' numbers"),
+    recipient_type: Literal["admin", "vendor"] | None = Query(None, description="admin: KOC contacts; vendor: vendors' contacts"),
     vendor_id: int | None = Query(None, description="Messages about / to this vendor"),
     kind: Literal["upload_summary", "store_visit", "vendor_assigned", "vendor_assigned_bulk", "test",
                   "vendor_lead", "vendor_bulk"] | None = None,
@@ -209,7 +391,7 @@ def list_messages(
     page_size: PageSize = 10,
 ):
     """Newest first. Every row, old kinds (vendor_lead, vendor_bulk: before Dec 2026, recipient_type
-    admin) and new."""
+    admin) and new. recipient_id: the contact (rows before 2026-12-08: the old lists' ids)."""
     schema_check.require(db, MSG)
     query = select(WhatsAppMessage)
     if status_:
@@ -238,141 +420,22 @@ def retry_message(message_id: int, db: DbSession, _: AdminUser):
     return whatsapp_alerts.serialize(whatsapp_alerts.retry(db, message))
 
 
-# ── Test ───────────────────────────────────────────────────────────────
-@router.post("/test")
-def send_test(body: SendTestBody, db: DbSession, user: AdminUser):
-    """Sends a sample message to one recipient right now and returns the result, including
-    KwikEngage's answer. Works while WHATSAPP_ALERTS_ENABLED is still false, to check the API key,
-    template ids and phone format first. template: upload_summary (default) or visit.
-    400 if the API key or template id is not set."""
-    recipient = _recipient_or_404(db, body.recipient_id)
-    schema_check.require(db, MSG)
-    if not settings.KWIKENGAGE_API_KEY:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "KWIKENGAGE_API_KEY is not set")
-    try:
-        message = whatsapp_alerts.send_test(db, recipient, body.template, user.id)
-    except ValueError as exc:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
-    _log_test(db, ADMIN_NUMBER, recipient, user, body.template, message)
-    return whatsapp_alerts.serialize(message)
-
-
-# ── Vendors: numbers and alert switches ────────────────────────────────
-def _vendor_or_404(db, vendor_id: int) -> Vendor:
-    vendor = db.get(Vendor, vendor_id)
-    if vendor is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Vendor not found")
-    return vendor
-
-
-def _vendor_number_or_404(db, number_id: int) -> VendorWhatsAppNumber:
-    number = db.get(VendorWhatsAppNumber, number_id)
-    if number is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Number not found")
-    return number
-
-
-@router.get("/vendors")
-def list_vendors(db: DbSession, _: ReadAdmin):
-    """Every vendor with its alerts switch and numbers (active vendors first, then by name)."""
-    vendors = db.exec(select(Vendor).order_by(Vendor.is_active.desc(), Vendor.name)).all()
-    by_vendor: dict[int, list] = {}
-    for n in db.exec(select(VendorWhatsAppNumber).order_by(VendorWhatsAppNumber.name, VendorWhatsAppNumber.id)):
-        by_vendor.setdefault(n.vendor_id, []).append(vendor_alerts.number_out(n))
-    switches = {s.vendor_id: s.alerts_enabled for s in db.exec(select(VendorAlertSetting))}
-    return [{"vendor_id": v.id, "vendor_name": v.name, "vendor_active": v.is_active,
-             "alerts_enabled": switches.get(v.id, True), "numbers": by_vendor.get(v.id, []),
-             "active_numbers": sum(n["is_active"] for n in by_vendor.get(v.id, []))} for v in vendors]
-
-
-@router.get("/vendors/{vendor_id}/numbers")
-def list_vendor_numbers(vendor_id: int, db: DbSession, _: ReadAdmin):
-    _vendor_or_404(db, vendor_id)
-    return [vendor_alerts.number_out(n) for n in vendor_alerts.numbers(db, vendor_id)]
-
-
-@router.post("/vendors/{vendor_id}/numbers", status_code=status.HTTP_201_CREATED)
-def add_vendor_number(vendor_id: int, body: VendorNumberCreate, db: DbSession, user: AdminUser):
-    """409 if this vendor already has the number (in any format); another vendor may have it too.
-    Applies at once: the next alert to this vendor goes to it. Logged (action added)."""
-    _vendor_or_404(db, vendor_id)
-    now = whatsapp_alerts.utcnow()
-    number = VendorWhatsAppNumber(vendor_id=vendor_id, name=body.name, phone_e164=_phone_or_422(body.phone),
-                                  is_active=body.is_active, created_by=user.id, created_at=now,
-                                  updated_by=user.id, updated_at=now)
-    return _save_number(db, number, VENDOR_NUMBER, "added", user, None)
-
-
-@router.patch("/vendor-numbers/{number_id}")
-def update_vendor_number(number_id: int, body: VendorNumberUpdate, db: DbSession, user: AdminUser):
-    """Only the fields sent change: name, phone, is_active (false = paused). Logged with before / after."""
-    number = _vendor_number_or_404(db, number_id)
-    action, before = _edit(number, body, user)
-    return _save_number(db, number, VENDOR_NUMBER, action, user, before)
-
-
-@router.delete("/vendor-numbers/{number_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_vendor_number(number_id: int, db: DbSession, user: AdminUser):
-    """Messages already queued for it are still sent. Logged (action removed, with the old values)."""
-    number = _vendor_number_or_404(db, number_id)
-    vendor_alerts.log_change(db, kind=VENDOR_NUMBER, action="removed", actor=user, number_id=number.id,
-                             vendor_id=number.vendor_id, before=vendor_alerts.number_out(number))
-    db.delete(number)
-    db.commit()
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-
-@router.post("/vendor-numbers/{number_id}/test")
-def test_vendor_number(number_id: int, body: VendorTestBody, db: DbSession, user: AdminUser):
-    """Sends a sample alert (template lead, bulk, upload_summary or visit) to this number now and returns the result.
-    Works while alerts are disabled or the number is paused. 400 if the API key or template id is not set."""
-    number = _vendor_number_or_404(db, number_id)
-    vendor = _vendor_or_404(db, number.vendor_id)
-    schema_check.require(db, MSG)
-    if not settings.KWIKENGAGE_API_KEY:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "KWIKENGAGE_API_KEY is not set")
-    try:
-        message = vendor_alerts.send_test(db, number, vendor, body.template, user.id)
-    except ValueError as exc:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
-    _log_test(db, VENDOR_NUMBER, number, user, body.template, message)
-    return whatsapp_alerts.serialize(message)
-
-
-@router.put("/vendors/{vendor_id}/alerts")
-def set_vendor_alerts(vendor_id: int, body: VendorAlertsSwitch, db: DbSession, user: AdminUser):
-    """The vendor's alerts switch, for all its numbers: off = nothing is queued for the vendor (leads
-    assigned meanwhile are recorded as vendor_off and not sent later). Logged when it changes."""
-    _vendor_or_404(db, vendor_id)
-    setting = db.get(VendorAlertSetting, vendor_id)
-    was = True if setting is None else setting.alerts_enabled
-    if was != body.enabled:
-        if setting is None:
-            setting = VendorAlertSetting(vendor_id=vendor_id, alerts_enabled=body.enabled,
-                                         updated_by=user.id, updated_at=whatsapp_alerts.utcnow())
-        setting.alerts_enabled = body.enabled
-        setting.updated_by, setting.updated_at = user.id, whatsapp_alerts.utcnow()
-        db.add(setting)
-        vendor_alerts.log_change(db, kind=VENDOR_ALERTS, action="alerts_on" if body.enabled else "alerts_off",
-                                 actor=user, vendor_id=vendor_id, before={"alerts_enabled": was},
-                                 after={"alerts_enabled": body.enabled})
-        db.commit()
-    return {"vendor_id": vendor_id, "alerts_enabled": body.enabled}
-
-
 # ── Change log and the vendor alert ledger ─────────────────────────────
 @router.get("/log")
 def change_log(
     db: DbSession,
     _: ReadAdmin,
-    kind: Literal["admin_number", "vendor_number", "vendor_alerts"] | None = None,
+    kind: Literal["contact", "template", "vendor_paused",
+                  "admin_number", "vendor_number", "vendor_alerts"] | None = Query(
+        None, description="contact, template, vendor_paused; before 2026-12-08: admin_number, vendor_number, "
+                          "vendor_alerts"),
     vendor_id: int | None = None,
-    number_id: int | None = None,
+    number_id: int | None = Query(None, description="A contact id (with kind=contact; old kinds: the old lists' ids)"),
     page: int = Query(1, ge=1),
     page_size: PageSize = 20,
 ):
-    """Every add / edit / pause / resume / remove / test of a number and every vendor switch change,
-    newest first, with before / after values. number_id needs kind (admin and vendor ids overlap)."""
+    """Every add / edit / pause / resume / remove / test of a contact, every template change and every
+    vendor pause, newest first, with before / after values."""
     query = select(WhatsAppChangeLog)
     if kind:
         query = query.where(WhatsAppChangeLog.kind == kind)
@@ -398,7 +461,7 @@ def vendor_lead_alerts(
     page: int = Query(1, ge=1),
     page_size: PageSize = 20,
 ):
-    """Why a vendor was or wasn't alerted about a lead: one row per (lead, vendor), newest first."""
+    """Why a lead assigned to a vendor was or wasn't alerted: one row per (lead, vendor), newest first."""
     schema_check.require(db, LEDGER)
     query = select(VendorLeadAlert)
     for column, value in ((VendorLeadAlert.vendor_id, vendor_id), (VendorLeadAlert.source, source),

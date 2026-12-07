@@ -17,6 +17,7 @@ from app.core.config import settings
 from app.core.request_memo import RequestMemoMiddleware
 from app.db.session import engine, read_engine
 from app.services.crm_leads.service import backfill_phone_e164
+from app.services import whatsapp_contacts
 from app.services.lead_crm import seed_vendors
 from app.services.sync_scheduler import kwik_loop, sync_loop, warm_loop
 from app.services.vendor_alerts import scan_loop as vendor_alert_loop
@@ -36,6 +37,20 @@ async def lifespan(app: FastAPI):
     # First run: create the vendors OHP, Phodeo and RJ with their areas
     with Session(engine) as session:
         seed_vendors(session)
+
+    # WhatsApp: one template row per alert type, from .env the first time (then the table counts); and a
+    # loud warning while the old number lists were not moved into crm_whatsapp_contacts (nobody gets alerts)
+    try:
+        with Session(engine) as session:
+            added = whatsapp_contacts.seed_templates(session)
+            if added:
+                logger.info("WhatsApp templates seeded from .env: %s", ", ".join(added))
+            if whatsapp_contacts.legacy_not_moved(session):
+                logger.error("WhatsApp contacts are empty but the old number lists are not: run "
+                             "migrations/2026-12-08_whatsapp_contacts_templates.sql (until then no alert has a "
+                             "recipient)")
+    except Exception:  # noqa: BLE001
+        logger.exception("WhatsApp templates could not be seeded")
 
     # Sheet rows synced before phone_e164 existed: fill it so duplicate checks see them
     try:

@@ -1,9 +1,8 @@
 """The outbox every WhatsApp alert goes through, and its sender.
 
-Who queues what:
-  app/services/shared_lead_alerts.py   upload summaries (Vendor -> KOC, Dhruva -> KOC) and store visits,
-                                       to the admin numbers (crm_whatsapp_recipients) and the vendor's
-  app/services/vendor_alerts.py        KOC -> Vendors leads assigned to a vendor, to the vendor's numbers
+Who queues what (to whom: app/services/whatsapp_contacts.py, the contacts and templates):
+  app/services/shared_lead_alerts.py   upload summaries (Vendor -> KOC, Dhruva -> KOC) and store visits
+  app/services/vendor_alerts.py        KOC -> Vendors leads assigned to a vendor
 Requests only ADD ROWS to crm_whatsapp_messages and return at once: KwikEngage is never called inside a
 request, so a slow or broken KwikEngage can't slow down or fail adding leads.
 
@@ -23,7 +22,7 @@ from sqlalchemy import delete, update
 from sqlmodel import Session, col, select
 
 from app.core.config import settings
-from app.models.whatsapp_alert import MessageKind, MessageStatus, WhatsAppMessage, WhatsAppRecipient
+from app.models.whatsapp_alert import MessageKind, MessageStatus, WhatsAppMessage
 from app.services import kwikengage
 from app.services.periods import IST
 
@@ -43,16 +42,12 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def active_recipients(db: Session) -> list[WhatsAppRecipient]:
-    return list(db.exec(select(WhatsAppRecipient).where(WhatsAppRecipient.is_active == True)  # noqa: E712
-                        .order_by(WhatsAppRecipient.id)).all())
-
-
 def new_message(recipient, now: datetime, **values) -> WhatsAppMessage:
-    """A pending outbox row for one number: an admin recipient or a vendor number (both have id, name
-    and phone_e164; recipient_type in values says which, default admin)."""
+    """A pending outbox row for one contact (id, name, phone_e164; recipient_type in values: admin or
+    vendor, default admin). language: the template's (default KWIKENGAGE_TEMPLATE_LANGUAGE)."""
+    language = values.pop("language", None) or settings.KWIKENGAGE_TEMPLATE_LANGUAGE
     return WhatsAppMessage(recipient_id=recipient.id, recipient_name=recipient.name,
-                           to_phone=recipient.phone_e164, language=settings.KWIKENGAGE_TEMPLATE_LANGUAGE,
+                           to_phone=recipient.phone_e164, language=language,
                            status=MessageStatus.PENDING, attempts=0, next_attempt_at=now,
                            created_at=now, updated_at=now, **values)
 
@@ -165,17 +160,6 @@ def retry(db: Session, message: WhatsAppMessage) -> WhatsAppMessage:
     db.commit()
     db.refresh(message)
     return message
-
-
-def send_test(db: Session, recipient: WhatsAppRecipient, template: str, actor_user_id: int, client=None) -> WhatsAppMessage:
-    """Send a sample message now (not through the worker), so the setup can be checked on the spot.
-    Works even with WHATSAPP_ALERTS_ENABLED=false. template: upload_summary or visit. Raises ValueError
-    if the template id is missing."""
-    from app.services import shared_lead_alerts
-
-    template_id = shared_lead_alerts.template_id_for(template)
-    return send_now(db, recipient, template_id, shared_lead_alerts.sample_parameters(template), actor_user_id,
-                    client=client)
 
 
 def send_now(db: Session, recipient, template_id: str, params: list[str], actor_user_id: int, client=None,

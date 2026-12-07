@@ -2,17 +2,20 @@
 the store visit. Both go through the outbox, worker, retries and message log of
 app/services/whatsapp_alerts.py; nothing is sent inside a request.
 
-1. Upload summary (KWIKENGAGE_UPLOAD_SUMMARY_TEMPLATE_ID), queued by queue_upload_summary() after every
+Templates and who gets them: app/services/whatsapp_contacts.py (the upload_summary and store_visit
+template rows; contacts with those toggles on).
+
+1. Upload summary (template upload_summary), queued by queue_upload_summary() after every
    Vendor -> KOC and Dhruva -> KOC upload (bulk save) and single add:
        {{1}} vendor name, or "Dhruva"
        {{2}} leads shared: every row submitted (1 for a single add)
        {{3}} already with KOC (not saved)
        {{4}} uploaded to the CRM (saved)
    Sent even when {{4}} is 0. A single add is summarised only when the lead was saved or is already with
-   KOC (a 409 duplicate or a 422 sends nothing). To: the active admin numbers and, for Vendor -> KOC,
-   that vendor's active numbers when its alerts switch is on.
+   KOC (a 409 duplicate or a 422 sends nothing). To: the KOC contacts with the toggle on and, for
+   Vendor -> KOC, that vendor's contacts with the toggle on (unless the vendor is paused). No branch.
 
-2. Store visit (KWIKENGAGE_VISIT_TEMPLATE_ID), found by scan_visits() inside the vendor alert scan
+2. Store visit (template store_visit), found by scan_visits() inside the vendor alert scan
    (app/services/vendor_alerts.py, every VENDOR_ALERT_SCAN_SECONDS). Every spin workflow row with a phone
    is a visit. A visit alerts when it was created after go-live (the first scan stores it as the
    "store_visit" row of crm_vendor_alert_baselines; earlier visits never alert) and within the last
@@ -24,12 +27,13 @@ app/services/whatsapp_alerts.py; nothing is sent inside a request.
        {{4}} the visit date (IST, e.g. "4 Dec 2026")
    Once per (visit, vendor or Dhruva, phone), through the ledger crm_store_visit_alerts (its unique key):
    a vendor that shared the same phone twice still gets one message. "Visited <branch> on <date>" is
-   logged in the activity of every matching shared lead. To: Vendor -> KOC: the vendor's active numbers
-   (when switched on) + the admin numbers; Dhruva -> KOC: the admin numbers.
+   logged in the activity of every matching shared lead. To: the contacts with the toggle on whose
+   branches include the visit's branch: Vendor -> KOC: the vendor's (unless paused) + KOC's; Dhruva -> KOC:
+   KOC's.
 
-No parameter is ever empty. While WHATSAPP_ALERTS_ENABLED is false or the template id is not set, nothing
-is queued: upload summaries are simply not sent; visits are recorded (alerts_off / no_template) and never
-sent later (no backlog).
+No parameter is ever empty. While WHATSAPP_ALERTS_ENABLED is false or the template is off / has no id,
+nothing is queued: upload summaries are simply not sent; visits are recorded (alerts_off / no_template)
+and never sent later (no backlog).
 """
 import logging
 import re
@@ -45,9 +49,9 @@ from app.models.dhruva import DhruvaLead, DhruvaPhone
 from app.models.vendor import Vendor
 from app.models.vendor_to_koc import VendorToKocLead
 from app.models.whatsapp_alert import (
-    MessageKind, RecipientType, StoreVisitAlert, VendorAlertBaseline, VisitState, WhatsAppMessage,
+    AlertType, MessageKind, StoreVisitAlert, VendorAlertBaseline, VisitState, WhatsAppMessage,
 )
-from app.services import kwikengage, lead_activity, vendor_alerts, whatsapp_alerts
+from app.services import kwikengage, lead_activity, vendor_alerts, whatsapp_alerts, whatsapp_contacts
 from app.services.periods import IST
 
 logger = logging.getLogger(__name__)
@@ -96,29 +100,13 @@ def sample_parameters(template: str, owner_name: str = "Test vendor") -> list[st
     return upload_parameters(owner_name, 10, 3, 7)
 
 
-def template_id_for(template: str) -> str:
-    """The id of the upload_summary / visit template. ValueError when it is not set."""
-    name = "KWIKENGAGE_VISIT_TEMPLATE_ID" if template == "visit" else "KWIKENGAGE_UPLOAD_SUMMARY_TEMPLATE_ID"
-    value = getattr(settings, name)
-    if not value:
-        raise ValueError(f"{name} is not set")
-    return value
-
-
 # ── Recipients ─────────────────────────────────────────────────────────
-def recipients(db: Session, vendor_id: int | None) -> list[tuple[str, object]]:
-    """[(recipient type, number)]: the vendor's active numbers (when its switch is on), then the admins'."""
-    out: list[tuple[str, object]] = []
-    if vendor_id is not None and vendor_alerts.alerts_enabled(db, vendor_id):
-        out += [(RecipientType.VENDOR, n) for n in vendor_alerts.numbers(db, vendor_id, active_only=True)]
-    out += [(RecipientType.ADMIN, r) for r in whatsapp_alerts.active_recipients(db)]
-    return out
-
-
 def _messages(targets, now: datetime, **values) -> list[WhatsAppMessage]:
+    """One outbox row per contact (recipient_type from the contact: admin = KOC, vendor)."""
     out = []
-    for recipient_type, number in targets:
-        message = whatsapp_alerts.new_message(number, now, recipient_type=recipient_type, **values)
+    for contact in targets:
+        message = whatsapp_alerts.new_message(contact, now, recipient_type=whatsapp_contacts.recipient_type(contact),
+                                              **values)
         message.parameters = list(values["parameters"])
         out.append(message)
     return out
@@ -132,17 +120,18 @@ def queue_upload_summary(db: Session, *, flow: str, vendor: Vendor | None, total
     try:
         if not settings.WHATSAPP_ALERTS_ENABLED or total <= 0:
             return 0
-        template_id = settings.KWIKENGAGE_UPLOAD_SUMMARY_TEMPLATE_ID
-        if not template_id:
-            logger.warning("Upload summary not queued: KWIKENGAGE_UPLOAD_SUMMARY_TEMPLATE_ID is not set")
+        template = whatsapp_contacts.usable(db, AlertType.UPLOAD_SUMMARY)
+        if template is None:
+            logger.info("Upload summary not queued: its template is off or has no id")
             return 0
         vendor_id = vendor.id if flow == FLOW_VTK and vendor is not None else None
         owner = vendor.name if vendor_id is not None else DHRUVA_NAME
-        targets = recipients(db, vendor_id)
+        targets = whatsapp_contacts.recipients(db, AlertType.UPLOAD_SUMMARY, vendor_id)
         if not targets:
             return 0
         messages = _messages(targets, whatsapp_alerts.utcnow(), kind=MessageKind.UPLOAD_SUMMARY,
-                             template_id=template_id, source=flow, vendor_id=vendor_id, lead_count=total,
+                             template_id=template.template_id, language=template.language, source=flow,
+                             vendor_id=vendor_id, lead_count=total,
                              actor_user_id=actor_user_id, parameters=upload_parameters(owner, total, already, added))
         db.add_all(messages)
         db.commit()
@@ -283,24 +272,25 @@ def _record(db: Session, groups, now: datetime) -> dict[str, int]:
         named = sorted((s for s in leads if (s.name or "").strip()), key=lambda s: s.shared_at, reverse=True)
         params = visit_parameters(owner, named[0].name if named else None, visit.phone, branch, visit.at)
         messages: list[WhatsAppMessage] = []
+        template = whatsapp_contacts.usable(db, AlertType.STORE_VISIT)
         if not settings.WHATSAPP_ALERTS_ENABLED:
             state = VisitState.ALERTS_OFF
-        elif not settings.KWIKENGAGE_VISIT_TEMPLATE_ID:
+        elif template is None:
             state = VisitState.NO_TEMPLATE
         else:
-            targets = recipients(db, vendor_id)
+            targets = whatsapp_contacts.recipients(db, AlertType.STORE_VISIT, vendor_id, visit.branch_id)
             if targets:
                 state = VisitState.ALERTED
                 messages = _messages(targets, now, kind=MessageKind.STORE_VISIT,
-                                     template_id=settings.KWIKENGAGE_VISIT_TEMPLATE_ID, source=flow,
+                                     template_id=template.template_id, language=template.language, source=flow,
                                      vendor_id=vendor_id, lead_id=leads[0].lead_id, lead_key=visit.id,
                                      lead_count=len(leads), actor_user_id=None, parameters=params)
-            elif vendor_id is not None and not vendor_alerts.alerts_enabled(db, vendor_id):
+            elif whatsapp_contacts.is_paused(db, vendor_id):     # nobody: the vendor paused, no KOC contact
                 state = VisitState.VENDOR_OFF
             else:
                 state = VisitState.NO_NUMBERS
         if state == VisitState.NO_TEMPLATE:
-            logger.warning("Store visit alert not queued: KWIKENGAGE_VISIT_TEMPLATE_ID is not set")
+            logger.info("Store visit alert not queued: its template is off or has no id")
         try:
             db.add_all(messages)
             db.flush()

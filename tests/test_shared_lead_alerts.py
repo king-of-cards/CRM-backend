@@ -10,6 +10,7 @@ from sqlmodel import Session, select
 
 from tests.test_crm_leads_api import API
 from tests.test_vendor_alerts import VendorAlertBase
+from tests.whatsapp_helpers import add_contacts, contact
 
 from app.core.config import settings
 from app.models.dhruva import DhruvaLead
@@ -17,7 +18,7 @@ from app.models.lead_activity import LeadActivity
 from app.models.user import User
 from app.models.vendor_to_koc import VendorToKocLead
 from app.models.whatsapp_alert import (
-    MessageKind, RecipientType, StoreVisitAlert, VendorAlertBaseline, VisitState, WhatsAppMessage, WhatsAppRecipient,
+    MessageKind, RecipientType, StoreVisitAlert, VendorAlertBaseline, VisitState, WhatsAppContact, WhatsAppMessage,
 )
 from app.services import shared_lead_alerts as sla
 from app.services import vendor_alerts, whatsapp_alerts
@@ -33,14 +34,13 @@ class SharedLeadAlertBase(VendorAlertBase):
         self.visits: list[sla.Visit] = []
         self.visit_patch = mock.patch.object(sla, "_workflow_visits", lambda since: [v for v in self.visits if v.at > since])
         self.visit_patch.start()
-        now = whatsapp_alerts.utcnow()
         with Session(self.engine) as s:
             dhruva = User(name="Dhruva One", email="dhruva1@example.com", hashed_password="x", role="dhruva")
             s.add(dhruva)
-            s.add(WhatsAppRecipient(name="Owner", phone_e164="+919900000001", is_active=True, created_at=now, updated_at=now))
             s.commit()
             s.refresh(dhruva)
             self.users["dhruva"] = dhruva
+        self.koc_id, = add_contacts(self.engine, contact("Owner", "+919900000001"))     # a KOC contact
 
     def tearDown(self):
         self.visit_patch.stop()
@@ -74,11 +74,24 @@ class UploadSummaryTests(SharedLeadAlertBase):
         self.assertEqual({(r.kind, r.template_id, r.vendor_id, tuple(r.parameters)) for r in rows},
                          {(MessageKind.UPLOAD_SUMMARY, "upload_tpl", self.vendor_ids["phodeo"], ("Phodeo", "1", "0", "1"))})
 
-    def test_vendor_switched_off_only_the_admins(self):
+    def test_vendor_paused_only_the_admins(self):
         self.add_number("phodeo", "9845000001")
-        self.assertEqual(self.api("put", f"/vendors/{self.vendor_ids['phodeo']}/alerts", json={"enabled": False}).status_code, 200)
+        self.pause("phodeo")
         self.assertEqual(self.vtk_add().status_code, 201)
         self.assertEqual([r.recipient_type for r in self.messages()], [RecipientType.ADMIN])
+
+    def test_toggles_and_template_switch(self):
+        self.add_number("phodeo", "9845000001", alerts={"upload_summary": False})
+        self.add_koc("9845000009", "KOC no summaries", alerts={"upload_summary": False})
+        self.assertEqual(self.vtk_add().status_code, 201)
+        self.assertEqual([r.to_phone for r in self.messages()], ["+919900000001"])      # toggles off: not them
+        resp = self.api("patch", "/templates/upload_summary", json={"enabled": False})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(self.vtk_add(dict(LEAD, phone="9845012399")).status_code, 201)
+        self.assertEqual(len(self.messages()), 1)                                        # template off: nothing
+        self.api("patch", "/templates/upload_summary", json={"enabled": True, "template_id": "new_tpl", "language": "en_GB"})
+        self.assertEqual(self.vtk_add(dict(LEAD, phone="9845012398")).status_code, 201)
+        self.assertEqual([(r.template_id, r.language) for r in self.messages()[1:]], [("new_tpl", "en_GB")])
 
     def test_dhruva_single_and_bulk_go_to_the_admins_only(self):
         self.add_number("phodeo", "9845000001")
@@ -217,20 +230,40 @@ class StoreVisitTests(SharedLeadAlertBase):
     def test_vendor_off_and_nobody_to_send_to(self):
         self.add_number("phodeo", "9845000001")
         self.assertEqual(self.vtk_add().status_code, 201)
-        self.api("put", f"/vendors/{self.vendor_ids['phodeo']}/alerts", json={"enabled": False})
+        self.pause("phodeo")
         go_live = self.start()
         self.visit(950, "9845012345", go_live + timedelta(minutes=1))
         self.scan()
         self.assertEqual([r.recipient_type for r in self.messages(MessageKind.STORE_VISIT)], [RecipientType.ADMIN])
         with Session(self.engine) as s:
-            for r in s.exec(select(WhatsAppRecipient)):
+            for r in s.exec(select(WhatsAppContact).where(WhatsAppContact.vendor_id == None)):  # noqa: E711
                 r.is_active = False
                 s.add(r)
             s.commit()
         self.visit(951, "9845012345", go_live + timedelta(minutes=2))
         self.scan()
         self.assertEqual([r.state for r in self.ledger()], [VisitState.ALERTED, VisitState.VENDOR_OFF])
+        self.pause("phodeo", False)                                                    # not paused: no one active
+        with Session(self.engine) as s:
+            for r in s.exec(select(WhatsAppContact)):
+                r.is_active = False
+                s.add(r)
+            s.commit()
+        self.visit(952, "9845012345", go_live + timedelta(minutes=3))
+        self.scan()
+        self.assertEqual(self.ledger()[-1].state, VisitState.NO_NUMBERS)
 
+    def test_branches_decide_who_hears_of_a_visit(self):
+        self.add_number("phodeo", "9845000001", "Jayanagar only", all_branches=False, branch_ids=["4"])
+        self.add_number("phodeo", "9845000002", "Chamrajpet only", all_branches=False, branch_ids=["1"])
+        self.assertEqual(self.vtk_add().status_code, 201)
+        go_live = self.start()
+        self.visit(960, "9845012345", go_live + timedelta(minutes=1), branch="4")
+        self.visit(961, "9845012345", go_live + timedelta(minutes=2), branch="1")
+        self.scan()
+        rows = self.messages(MessageKind.STORE_VISIT)
+        self.assertEqual(sorted((r.lead_key, r.recipient_name) for r in rows),
+                         [("960", "Jayanagar only"), ("960", "Owner"), ("961", "Chamrajpet only"), ("961", "Owner")])
     def test_old_visits_are_not_read(self):
         self.assertEqual(self.vtk_add().status_code, 201)
         self.share_at("9845012345", datetime(2026, 2, 1, tzinfo=timezone.utc))
@@ -253,14 +286,15 @@ class StoreVisitTests(SharedLeadAlertBase):
         self.assertEqual(self.api("get", "/store-visit-alerts", params={"flow": "dhruva"}).json()["total"], 0)
         self.assertEqual(self.api("get", "/store-visit-alerts", who="phodeo").status_code, 403)
         status_ = self.api("get", "/status").json()
-        self.assertEqual((status_["upload_summary_template_id"], status_["visit_template_id"]), ("upload_tpl", "visit_tpl"))
+        templates = {t["alert_type"]: t["template_id"] for t in status_["templates"]}
+        self.assertEqual((templates["upload_summary"], templates["store_visit"]), ("upload_tpl", "visit_tpl"))
         self.assertIsNotNone(status_["store_visit_alerts_started"])
         self.assertNotIn(sla.VISIT_SOURCE, status_["vendor_alerts_started"])
         self.assertEqual(self.api("get", "/messages", params={"kind": "store_visit"}).json()["total"], 1)
         n = self.add_number("phodeo", "9845000001")
         sent = []
         with mock.patch.object(whatsapp_alerts, "send_message", lambda db, m, **kw: sent.append(m) or m):
-            resp = self.api("post", f"/vendor-numbers/{n['id']}/test", json={"template": "visit"})
+            resp = self.api("post", f"/contacts/{n['id']}/test", json={"template": "store_visit"})
         self.assertEqual(resp.status_code, 200, resp.text)
         self.assertEqual((sent[0].template_id, sent[0].parameters[0]), ("visit_tpl", "Phodeo"))
 

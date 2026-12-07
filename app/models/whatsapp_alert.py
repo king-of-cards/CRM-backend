@@ -2,10 +2,19 @@
 
 Not to be confused with app/models/whatsapp_lead.py (leads that come in from the WhatsApp sheet).
 
-  crm_whatsapp_recipients        the admin numbers: upload summaries and store visits (app/services/shared_lead_alerts.py)
-  crm_vendor_whatsapp_numbers    each vendor's numbers: alerted when a KOC -> Vendors lead is assigned to it
-  crm_vendor_alert_settings      a vendor's alerts switch (no row = on)
-  crm_whatsapp_change_log        every change to both lists and the switches, with before / after values
+  crm_whatsapp_templates         one row per alert type (AlertType): KwikEngage template id, language, on/off.
+                                 Seeded from .env at startup; .env is only the fallback for a missing row
+  crm_whatsapp_contacts          everyone who gets alerts: KOC / admin contacts (vendor_id null) and vendor
+                                 contacts, with their branches and one toggle per alert type
+                                 (app/services/whatsapp_contacts.py decides who gets what)
+  crm_vendor_alert_settings      a vendor's "paused" flag (alerts_enabled false = paused; no row = not
+                                 paused): while paused, none of its contacts gets any alert; their toggles
+                                 are kept and apply again when unpaused
+  crm_whatsapp_change_log        every change to contacts, templates and pauses, and every test send, with
+                                 before / after values
+  crm_whatsapp_recipients,       the admin numbers and the vendor numbers before 2026-12-08: moved into
+  crm_vendor_whatsapp_numbers    crm_whatsapp_contacts by migrations/2026-12-08_whatsapp_contacts_templates.sql;
+                                 kept unchanged, no longer read
   crm_vendor_lead_alerts         one row per (lead, vendor) ever handled: alerted or why not. The unique
                                  key is what makes "never twice" hold (app/services/vendor_alerts.py)
   crm_vendor_alert_baselines     per source: when vendor alerts started (leads seen before never alert);
@@ -40,14 +49,26 @@ class MessageKind:
     VENDOR_BULK = "vendor_bulk"     # (before Dec 2026) a Vendor -> KOC upload: the old admin bulk template
     UPLOAD_SUMMARY = "upload_summary"   # a Vendor -> KOC / Dhruva -> KOC upload or single add: the summary
     STORE_VISIT = "store_visit"         # a shared lead's phone spun at a store
-    TEST = "test"                   # POST /whatsapp-alerts/test, /vendor-numbers/{id}/test
+    TEST = "test"                   # POST /whatsapp-alerts/contacts/{id}/test, /templates/{type}/test
     VENDOR_ASSIGNED = "vendor_assigned"              # to a vendor: one lead assigned to it
     VENDOR_ASSIGNED_BULK = "vendor_assigned_bulk"    # to a vendor: several at once (the summary)
 
 
 class RecipientType:
-    ADMIN = "admin"         # crm_whatsapp_recipients
-    VENDOR = "vendor"       # crm_vendor_whatsapp_numbers
+    """crm_whatsapp_messages.recipient_type: admin = a KOC contact (no vendor), vendor = a vendor's contact."""
+    ADMIN = "admin"
+    VENDOR = "vendor"
+
+
+class AlertType:
+    """The alerts, each with its template row (crm_whatsapp_templates) and a toggle on every contact.
+    (Not the message kinds: vendor_lead / vendor_bulk alerts are logged as vendor_assigned /
+    vendor_assigned_bulk; the old message kinds vendor_lead / vendor_bulk are from before Dec 2026.)"""
+    UPLOAD_SUMMARY = "upload_summary"   # Vendor -> KOC / Dhruva -> KOC upload or single add
+    STORE_VISIT = "store_visit"         # a shared lead's phone spun at a store (has a branch)
+    VENDOR_LEAD = "vendor_lead"         # one KOC -> Vendors lead assigned to a vendor (spin: has a branch)
+    VENDOR_BULK = "vendor_bulk"         # several at once (one upload, one scan): the summary
+    ALL = (UPLOAD_SUMMARY, STORE_VISIT, VENDOR_LEAD, VENDOR_BULK)
 
 
 class AlertState:
@@ -57,9 +78,9 @@ class AlertState:
     BASELINE = "baseline"       # the vendor already had the lead when alerts started for the source
     OLD_LEAD = "old_lead"       # automatic / upload: arrived before alerts started or > 7 days ago
     ALERTS_OFF = "alerts_off"   # WHATSAPP_ALERTS_ENABLED=false
-    VENDOR_OFF = "vendor_off"   # the vendor's alerts switch is off
-    NO_NUMBERS = "no_numbers"   # the vendor has no active number
-    NO_TEMPLATE = "no_template" # the vendor template id is not set
+    VENDOR_OFF = "vendor_off"   # the vendor is paused (and no KOC contact gets these alerts)
+    NO_NUMBERS = "no_numbers"   # nobody to send to: no active contact with the toggle on (and the branch)
+    NO_TEMPLATE = "no_template" # someone would get it, but its template is off or has no id
 
 
 # ── Tables ─────────────────────────────────────────────────────────────
@@ -71,6 +92,44 @@ class WhatsAppRecipient(SQLModel, table=True):
     phone_e164: str = Field(max_length=20, unique=True)     # "+919845012345"
     is_active: bool = Field(default=True)
     created_at: datetime
+    updated_at: datetime
+
+
+class WhatsAppTemplate(SQLModel, table=True):
+    """One per AlertType. No row: the .env values apply (whatsapp_contacts.env_template)."""
+    __tablename__ = "crm_whatsapp_templates"
+
+    alert_type: str = Field(primary_key=True, max_length=30)    # AlertType
+    template_id: str = Field(default="", max_length=100)        # the approved KwikEngage template; "" = none
+    language: str = Field(default="en", max_length=20)
+    enabled: bool = Field(default=False)                        # off = nothing queued for this alert
+    updated_by: int | None = None                               # null: seeded from .env
+    updated_at: datetime
+
+
+class WhatsAppContact(SQLModel, table=True):
+    """Someone who gets alerts. vendor_id null = KOC / admin; otherwise only alerts about that vendor."""
+    __tablename__ = "crm_whatsapp_contacts"
+    __table_args__ = (UniqueConstraint("owner_key", "phone_e164", name="uq_crm_whatsapp_contacts_owner_phone"),)
+
+    id: int | None = Field(default=None, primary_key=True)
+    name: str = Field(max_length=100)
+    phone_e164: str = Field(max_length=20)                       # "+919845012345"
+    vendor_id: int | None = Field(default=None, foreign_key="crm_vendors.id", index=True)
+    owner_key: str = Field(max_length=20)                        # "koc" or "vendor:<id>": a phone once per owner
+    all_branches: bool = Field(default=True)
+    branch_ids: list[str] = Field(default_factory=list, sa_column=Column(JSON))   # when not all_branches
+    is_active: bool = Field(default=True)                        # false = paused: kept, gets nothing
+    alert_upload_summary: bool = Field(default=True)
+    alert_store_visit: bool = Field(default=True)
+    alert_vendor_lead: bool = Field(default=False)
+    alert_vendor_bulk: bool = Field(default=False)
+    # Where it came from (migration from the old number lists), for tracing old message log rows
+    legacy_table: str | None = Field(default=None, max_length=40)
+    legacy_id: int | None = None
+    created_by: int | None = None
+    created_at: datetime
+    updated_by: int | None = None
     updated_at: datetime
 
 
@@ -136,7 +195,8 @@ class VendorWhatsAppNumber(SQLModel, table=True):
 
 
 class VendorAlertSetting(SQLModel, table=True):
-    """A vendor's WhatsApp alerts switch. No row = on."""
+    """A vendor's "paused" flag: alerts_enabled false = paused (none of its contacts gets any alert;
+    their toggles are kept). No row = not paused."""
     __tablename__ = "crm_vendor_alert_settings"
 
     vendor_id: int = Field(primary_key=True, foreign_key="crm_vendors.id", sa_column_kwargs={"autoincrement": False})
@@ -150,10 +210,13 @@ class WhatsAppChangeLog(SQLModel, table=True):
     __tablename__ = "crm_whatsapp_change_log"
 
     id: int | None = Field(default=None, primary_key=True)
-    kind: str = Field(max_length=20, index=True)            # admin_number | vendor_number | vendor_alerts
-    number_id: int | None = Field(default=None, index=True)   # crm_whatsapp_recipients / crm_vendor_whatsapp_numbers id
+    # contact | template | vendor_paused; before 2026-12-08: admin_number | vendor_number | vendor_alerts
+    kind: str = Field(max_length=20, index=True)
+    number_id: int | None = Field(default=None, index=True)   # the contact id (old rows: the old lists' ids)
     vendor_id: int | None = Field(default=None, index=True)
-    action: str = Field(max_length=20)    # added | edited | paused | resumed | removed | test | alerts_on | alerts_off
+    # added | edited | paused | resumed | removed | test (contacts, templates); paused | unpaused (vendors);
+    # old rows also alerts_on | alerts_off
+    action: str = Field(max_length=20)
     before: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON))
     after: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON))
     actor_user_id: int | None = None
@@ -243,11 +306,25 @@ def _clean_name(value: str) -> str:
     return value
 
 
-class RecipientCreate(SQLModel):
+class AlertToggles(SQLModel):
+    """One switch per alert type (only those sent change, in a PATCH)."""
+    model_config = ConfigDict(extra="forbid")
+    upload_summary: bool | None = None
+    store_visit: bool | None = None
+    vendor_lead: bool | None = None
+    vendor_bulk: bool | None = None
+
+
+class ContactCreate(SQLModel):
     model_config = ConfigDict(extra="forbid")
     name: str
     phone: str = Field(description="Any Indian format (9845012345, +91 98450 12345) or +<country code>...")
+    vendor_id: int | None = Field(default=None, description="null = a KOC / admin contact")
+    all_branches: bool = True
+    branch_ids: list[str] = Field(default_factory=list, description="When all_branches is false: Branches page ids")
     is_active: bool = True
+    alerts: AlertToggles | None = Field(default=None, description="Default: KOC contacts upload_summary + store_visit; "
+                                                                  "vendor contacts all four")
 
     @field_validator("name")
     @classmethod
@@ -255,11 +332,15 @@ class RecipientCreate(SQLModel):
         return _clean_name(v)
 
 
-class RecipientUpdate(SQLModel):
+class ContactUpdate(SQLModel):
     model_config = ConfigDict(extra="forbid")
     name: str | None = None
     phone: str | None = None
+    vendor_id: int | None = None
+    all_branches: bool | None = None
+    branch_ids: list[str] | None = None
     is_active: bool | None = None
+    alerts: AlertToggles | None = None
 
     @field_validator("name")
     @classmethod
@@ -267,28 +348,23 @@ class RecipientUpdate(SQLModel):
         return None if v is None else _clean_name(v)
 
 
-class SendTestBody(SQLModel):
+class TemplateUpdate(SQLModel):
     model_config = ConfigDict(extra="forbid")
-    recipient_id: int
-    template: Literal["upload_summary", "visit"] = Field(
-        default="upload_summary", description="upload_summary: the upload summary template; visit: the store visit template")
+    template_id: str | None = Field(default=None, max_length=100)
+    language: str | None = Field(default=None, min_length=1, max_length=20)
+    enabled: bool | None = None
 
 
-class VendorNumberCreate(RecipientCreate):
-    pass
-
-
-class VendorNumberUpdate(RecipientUpdate):
-    pass
-
-
-class VendorAlertsSwitch(SQLModel):
+class ContactTestBody(SQLModel):
     model_config = ConfigDict(extra="forbid")
-    enabled: bool
+    template: Literal["upload_summary", "store_visit", "vendor_lead", "vendor_bulk"] = "upload_summary"
 
 
-class VendorTestBody(SQLModel):
+class TemplateTestBody(SQLModel):
     model_config = ConfigDict(extra="forbid")
-    template: Literal["lead", "bulk", "upload_summary", "visit"] = Field(
-        default="lead", description="lead: the vendor per-lead template; bulk: the vendor summary template; "
-                                    "upload_summary / visit: the upload summary / store visit template")
+    contact_id: int
+
+
+class VendorPause(SQLModel):
+    model_config = ConfigDict(extra="forbid")
+    paused: bool
