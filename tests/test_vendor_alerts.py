@@ -15,7 +15,7 @@ from app.core.config import settings
 from app.models.user import User
 from app.models.wedding_lead import WeddingLead
 from app.models.whatsapp_alert import (
-    AlertState, MessageKind, RecipientType, VendorLeadAlert, VendorWhatsAppNumber, WhatsAppChangeLog,
+    AlertState, MessageKind, RecipientType, VendorAlertBaseline, VendorLeadAlert, VendorWhatsAppNumber, WhatsAppChangeLog,
     WhatsAppMessage,
 )
 from app.models.whatsapp_lead import WhatsAppLead
@@ -27,6 +27,7 @@ SETTINGS = {
     "KWIKENGAGE_UPLOAD_SUMMARY_TEMPLATE_ID": "upload_tpl", "KWIKENGAGE_VISIT_TEMPLATE_ID": "visit_tpl",
     "KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID": "vendor_lead_tpl", "KWIKENGAGE_VENDOR_BULK_TEMPLATE_ID": "vendor_bulk_tpl",
     "KWIKENGAGE_TEMPLATE_LANGUAGE": "en", "KWIKENGAGE_PHONE_FORMAT": "digits",
+    "VENDOR_ASSIGNMENT_ALERTS_ENABLED": True,      # off by default; these tests are about the feature
 }
 
 
@@ -365,6 +366,84 @@ class AlertTests(VendorAlertBase):
                           out["vendors_alerts_off"], out["vendor_new_lead_days"]),
                          ("vendor_lead_tpl", "vendor_bulk_tpl", 3, 0, 7))
         self.assertEqual(set(out["vendor_alerts_started"]), {"spin", "whatsapp", "wedding", "wedding_planner"})
+
+
+
+class AssignmentAlertsOffTests(VendorAlertBase):
+    """VENDOR_ASSIGNMENT_ALERTS_ENABLED=false (the default): nothing queued, recorded or scanned for vendor
+    assignments, no template needed; store visits still checked; turned on, a source starts then."""
+
+    def setUp(self):
+        super().setUp()
+        self.off = mock.patch.object(settings, "VENDOR_ASSIGNMENT_ALERTS_ENABLED", False)
+        self.off.start()
+        self.add_number("phodeo", "9845012345", "Phodeo owner")
+        self.add_number("rj", "9845022222", "RJ owner")
+
+    def tearDown(self):
+        self.off.stop()
+        super().tearDown()
+
+    def ledger_rows(self) -> list[VendorLeadAlert]:
+        with Session(self.engine) as s:
+            return list(s.exec(select(VendorLeadAlert)).all())
+
+    def baseline_sources(self) -> set[str]:
+        with Session(self.engine) as s:
+            return {b.source for b in s.exec(select(VendorAlertBaseline))}
+
+    def test_the_default_is_off(self):
+        from app.core.config import Settings
+
+        self.assertFalse(Settings.model_fields["VENDOR_ASSIGNMENT_ALERTS_ENABLED"].default)
+
+    def test_nothing_is_scanned_queued_or_recorded(self):
+        self.sheet_wedding("Existing")
+        with mock.patch.object(vendor_alerts, "current_entries",
+                               side_effect=AssertionError("assignments read while off")):
+            result = self.scan()
+            key = self.sheet_wedding("New")
+            self.scan()
+        self.assertEqual(set(result), {"store_visit"})                  # only the store visit check ran
+        self.assertEqual(self.baseline_sources(), {"store_visit"})      # no vendor source started
+        rj = self.vendor_ids["rj"]
+        with self.logged_in("admin"):                                    # manual assignment
+            self.assertEqual(self.client.post(f"{API}/leads/wedding/{key}/vendors/{rj}").status_code, 200)
+            resp = self.client.post(f"{API}/crm-leads/wedding", json={"values": {      # single add
+                "phone": "9845011199", "name": "Added", "city": "Bangalore"}})
+            self.assertEqual(resp.status_code, 201, resp.text)
+            rows = [{"row": 2, "values": {"phone": "9845011111", "name": "Up one", "city": "Bangalore",
+                                          "assigned_to": "Automatic"}}]
+            self.assertEqual(self.client.post(f"{API}/crm-leads/wedding/import", json={"rows": rows})
+                             .json()["counts"]["imported"], 1)                          # upload
+        self.assertEqual(self.vendor_messages(), [])
+        self.assertEqual(self.ledger_rows(), [])
+
+    def test_status_reports_it_off_and_templates_not_needed(self):
+        with mock.patch.object(settings, "KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID", ""),                 mock.patch.object(settings, "KWIKENGAGE_VENDOR_BULK_TEMPLATE_ID", ""):
+            out = self.api("get", "/status").json()
+        self.assertEqual((out["vendor_assignment_alerts_enabled"], out["vendor_templates_required"]), (False, False))
+        self.assertIsNone(out["vendor_lead_template_id"])
+        with mock.patch.object(settings, "VENDOR_ASSIGNMENT_ALERTS_ENABLED", True):
+            out = self.api("get", "/status").json()
+        self.assertEqual((out["vendor_assignment_alerts_enabled"], out["vendor_templates_required"]), (True, True))
+
+    def test_turned_on_a_source_starts_then(self):
+        self.sheet_wedding("While off")
+        self.scan()
+        with mock.patch.object(settings, "VENDOR_ASSIGNMENT_ALERTS_ENABLED", True):
+            self.assertEqual(self.scan()["wedding"], {"baseline": 1})   # go-live now: no backlog
+            self.assertEqual(self.vendor_messages(), [])
+            key = self.sheet_wedding("After")
+            self.scan()
+            self.assertEqual({m.lead_key for m in self.vendor_messages("phodeo")}, {key})
+
+    def test_test_sends_still_work(self):
+        number = self.api("get", f"/vendors/{self.vendor_ids['phodeo']}/numbers").json()[0]
+        with mock.patch.object(kwikengage.httpx, "post", return_value=httpx.Response(
+                200, json={"status": "success", "message_id": "t-1"})):
+            resp = self.api("post", f"/vendor-numbers/{number['id']}/test", json={"template": "lead"})
+        self.assertEqual(resp.status_code, 200, resp.text)
 
 
 if __name__ == "__main__":

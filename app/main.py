@@ -12,6 +12,7 @@ import app.models  # noqa: F401  (registers table models on SQLModel.metadata)
 from app.api.v1.endpoints.analytics import warm_overview
 from app.api.v1.endpoints.spin_leads import warm_first_pages
 from app.api.v1.router import api_router
+from app.core import schema_check
 from app.core.config import settings
 from app.core.request_memo import RequestMemoMiddleware
 from app.db.session import engine, read_engine
@@ -29,6 +30,8 @@ async def lifespan(app: FastAPI):
     # Creates missing tables on the PRIMARY (MySQL) database only.
     # The read-only PostgreSQL database is never modified.
     SQLModel.metadata.create_all(engine)
+    # create_all never changes an existing table: log any still in an older shape (migration not run)
+    schema_check.log_problems(engine)
 
     # First run: create the vendors OHP, Phodeo and RJ with their areas
     with Session(engine) as session:

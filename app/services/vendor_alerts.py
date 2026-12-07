@@ -18,6 +18,12 @@ vendor_id) is what makes "never alert twice" hold, also with several server proc
   Each message goes to every active number of the vendor, through the existing outbox, worker, retries
   and delivery tracking (app/services/whatsapp_alerts.py).
 
+VENDOR_ASSIGNMENT_ALERTS_ENABLED=false (the default) turns all of this off: the requests queue and record
+nothing, and the scan skips steps 1-2 (it still runs the store visit check of shared_lead_alerts). Turned
+on, a source that never started starts at the next scan (go-live then). A source that had started before
+keeps its go-live: assignments made while the setting was off are then new pairs, with the usual rules
+(automatic ones alert only for leads that arrived in the last NEW_LEAD_DAYS days).
+
 While WHATSAPP_ALERTS_ENABLED is false, the vendor's switch is off, it has no active number or the
 template id is not set, new pairs are still recorded (alerts_off, vendor_off, no_numbers, no_template):
 handled, and never sent later.
@@ -413,12 +419,17 @@ def _save_retrying(db: Session, make_pairs, **kwargs) -> dict[str, int]:
 
 
 # ── Entry points ───────────────────────────────────────────────────────
+def assignment_alerts_on() -> bool:
+    """VENDOR_ASSIGNMENT_ALERTS_ENABLED: vendor "new lead assigned" alerts at all."""
+    return bool(settings.VENDOR_ASSIGNMENT_ALERTS_ENABLED)
+
+
 def on_assigned(db: Session, source: str, assigned: dict[str, list[tuple[int, str | None]]], *, manual: bool,
                 trigger: str, actor_user_id: int | None = None) -> dict[str, int]:
     """Leads just assigned in a request ({lead key: [(vendor id, how)]}). manual: an admin's own
     assignment, always alerted; otherwise (uploads) the 7-day / go-live rule. Never raises: an alert
-    problem must not fail the assignment."""
-    if source not in SOURCES or not any(assigned.values()):
+    problem must not fail the assignment. Nothing while VENDOR_ASSIGNMENT_ALERTS_ENABLED is false."""
+    if not assignment_alerts_on() or source not in SOURCES or not any(assigned.values()):
         return {}
     try:
         now = utcnow()
@@ -443,7 +454,7 @@ def on_new_leads(db: Session, source: str, keys, *, trigger: str, actor_user_id:
     """Leads just added or uploaded: their vendors now (automatic, manual or partner). Uploads: the
     7-day / go-live rule; manual (one lead added by an admin): always."""
     keys = {str(k) for k in keys}
-    if source not in SOURCES or not keys:
+    if not assignment_alerts_on() or source not in SOURCES or not keys:
         return {}
     try:
         entries = current_entries(db, source)
@@ -504,28 +515,41 @@ def _scan(db: Session) -> dict[str, dict]:
     result: dict[str, dict] = {}
     started = {b.source for b in db.exec(select(VendorAlertBaseline))}
     new: list[Pair] = []
-    for source in SOURCES:
-        rows = _source_rows(db, source)
-        entries = current_entries(db, source, rows)
-        if source not in started:
-            try:
-                result[source] = {AlertState.BASELINE: _baseline(db, source, entries, now)}
-            except IntegrityError:                         # another process started it meanwhile
-                db.rollback()
-            continue
-        known = {(k, v) for k, v in db.exec(select(VendorLeadAlert.lead_key, VendorLeadAlert.vendor_id)
-                                            .where(VendorLeadAlert.source == source))}
-        pairs = [(key, vid, how) for key, vs in entries.items() for vid, how in vs if (key, vid) not in known]
-        if not pairs:
-            continue
-        infos = lead_infos(db, source, {key for key, _, _ in pairs}, rows)
-        new.extend(Pair(source, key, vid, how, infos.get(key)) for key, vid, how in pairs)
+    # VENDOR_ASSIGNMENT_ALERTS_ENABLED=false: no assignment is looked at (only the store visits below)
+    for source in SOURCES if assignment_alerts_on() else ():
+        # One source failing (e.g. crm_vendor_lead_alerts still in an older shape: its migration not
+        # run) is logged and skipped: the other sources and the store visits below still run
+        try:
+            rows = _source_rows(db, source)
+            entries = current_entries(db, source, rows)
+            if source not in started:
+                try:
+                    result[source] = {AlertState.BASELINE: _baseline(db, source, entries, now)}
+                except IntegrityError:                         # another process started it meanwhile
+                    db.rollback()
+                continue
+            known = {(k, v) for k, v in db.exec(select(VendorLeadAlert.lead_key, VendorLeadAlert.vendor_id)
+                                                .where(VendorLeadAlert.source == source))}
+            pairs = [(key, vid, how) for key, vs in entries.items() for vid, how in vs if (key, vid) not in known]
+            if not pairs:
+                continue
+            infos = lead_infos(db, source, {key for key, _, _ in pairs}, rows)
+            new.extend(Pair(source, key, vid, how, infos.get(key)) for key, vid, how in pairs)
+        except Exception:  # noqa: BLE001
+            db.rollback()
+            logger.exception("Vendor alerts scan: %s failed (%s)", source, _schema_hint(db))
+            result[source] = {"error": 1}
     if new:
         def make():
             return [Pair(p.source, p.lead_key, p.vendor_id, p.how, p.info) for p in new]
 
-        result["new"] = _save_retrying(db, make, manual=False, trigger="scan", actor_user_id=None, now=now)
-        logger.info("Vendor alerts scan: %s", result["new"])
+        try:
+            result["new"] = _save_retrying(db, make, manual=False, trigger="scan", actor_user_id=None, now=now)
+            logger.info("Vendor alerts scan: %s", result["new"])
+        except Exception:  # noqa: BLE001
+            db.rollback()
+            logger.exception("Vendor alerts scan: saving new alerts failed (%s)", _schema_hint(db))
+            result["new"] = {"error": 1}
     # Store visits of leads shared with KOC (app/services/shared_lead_alerts.py), under the same lock
     from app.services import shared_lead_alerts
 
@@ -538,6 +562,19 @@ def _scan(db: Session) -> dict[str, dict]:
     if visits:
         result["store_visit"] = visits
     return result
+
+
+def _schema_hint(db: Session) -> str:
+    """For the scan's error log: the alert tables still in an older shape, or "tables up to date"."""
+    from app.core import schema_check
+
+    try:
+        bad = {name: schema_check.missing_columns(db.get_bind(), name)
+               for name in ("crm_vendor_lead_alerts", "crm_whatsapp_messages")}
+    except Exception:  # noqa: BLE001
+        return "schema not checked"
+    found = [f"{name} lacks {', '.join(cols)}: {schema_check.hint(name)}" for name, cols in bad.items() if cols]
+    return "; ".join(found) or "tables up to date"
 
 
 def run_scan() -> None:

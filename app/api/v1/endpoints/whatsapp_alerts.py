@@ -12,6 +12,9 @@ DELETE), messages (GET), messages/{id}/retry (POST), test (POST), vendors (GET),
 vendors/{vendor_id}/numbers (GET, POST), vendors/{vendor_id}/alerts (PUT), vendor-numbers/{id}
 (PATCH, DELETE), vendor-numbers/{id}/test (POST), log (GET), vendor-lead-alerts (GET),
 store-visit-alerts (GET).
+
+A table still in an older shape (its migration not run yet) gives a 503 naming the migration instead of
+a 500 (app/core/schema_check.py); GET /status still answers, with schema_problems.
 """
 from typing import Literal
 
@@ -21,6 +24,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
 from app.api.deps import AdminUser, DbSession, PageSize, ReadAdmin
+from app.core import schema_check
 from app.core.config import settings
 from app.models.vendor import Vendor
 from app.models.whatsapp_alert import (
@@ -36,6 +40,7 @@ router = APIRouter(prefix="/whatsapp-alerts", tags=["whatsapp alerts"])
 DUPLICATE_PHONE = "This number is already on the list"
 DUPLICATE_VENDOR_PHONE = "This vendor already has this number"
 ADMIN_NUMBER, VENDOR_NUMBER, VENDOR_ALERTS = "admin_number", "vendor_number", "vendor_alerts"
+MSG, LEDGER = "crm_whatsapp_messages", "crm_vendor_lead_alerts"      # schema_check.require
 
 
 def _phone_or_422(raw: str) -> str:
@@ -111,12 +116,20 @@ def _log_test(db, kind: str, number, user, template: str, message: WhatsAppMessa
 # ── Status ─────────────────────────────────────────────────────────────
 @router.get("/status")
 def get_status(db: DbSession, _: ReadAdmin):
-    """Is everything set up? (The API key itself is never returned.)"""
-    pending = db.exec(select(func.count()).select_from(WhatsAppMessage)
-                      .where(WhatsAppMessage.status == MessageStatus.PENDING)).one()
-    failed = db.exec(select(func.count()).select_from(WhatsAppMessage)
-                     .where(WhatsAppMessage.status == MessageStatus.FAILED)).one()
+    """Is everything set up? (The API key itself is never returned.) schema_problems: {table: the
+    columns it lacks, with the migration to run}; while crm_whatsapp_messages has some, the message
+    counts are null."""
+    problems = {name: {"missing_columns": missing, "fix": schema_check.hint(name)}
+                for name in (MSG, LEDGER)
+                if (missing := schema_check.missing_columns(db.get_bind(), name))}
+    pending = failed = None
+    if MSG not in problems:
+        pending = db.exec(select(func.count()).select_from(WhatsAppMessage)
+                          .where(WhatsAppMessage.status == MessageStatus.PENDING)).one()
+        failed = db.exec(select(func.count()).select_from(WhatsAppMessage)
+                         .where(WhatsAppMessage.status == MessageStatus.FAILED)).one()
     return {
+        "schema_problems": problems,
         "enabled": settings.WHATSAPP_ALERTS_ENABLED,
         "api_key_set": bool(settings.KWIKENGAGE_API_KEY),
         "upload_summary_template_id": settings.KWIKENGAGE_UPLOAD_SUMMARY_TEMPLATE_ID or None,
@@ -127,7 +140,10 @@ def get_status(db: DbSession, _: ReadAdmin):
         "active_recipients": len(whatsapp_alerts.active_recipients(db)),
         "pending_messages": pending,
         "failed_messages": failed,
-        # Alerts to vendors (app/services/vendor_alerts.py)
+        # Alerts to vendors (app/services/vendor_alerts.py): off = nothing queued or scanned, and the two
+        # templates below are not needed
+        "vendor_assignment_alerts_enabled": vendor_alerts.assignment_alerts_on(),
+        "vendor_templates_required": vendor_alerts.assignment_alerts_on(),
         "vendor_lead_template_id": settings.KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID or None,
         "vendor_bulk_template_id": settings.KWIKENGAGE_VENDOR_BULK_TEMPLATE_ID or None,
         "vendor_scan_seconds": settings.VENDOR_ALERT_SCAN_SECONDS,
@@ -192,7 +208,9 @@ def list_messages(
     page: int = Query(1, ge=1),
     page_size: PageSize = 10,
 ):
-    """Newest first."""
+    """Newest first. Every row, old kinds (vendor_lead, vendor_bulk: before Dec 2026, recipient_type
+    admin) and new."""
+    schema_check.require(db, MSG)
     query = select(WhatsAppMessage)
     if status_:
         query = query.where(WhatsAppMessage.status == status_)
@@ -211,6 +229,7 @@ def list_messages(
 @router.post("/messages/{message_id}/retry")
 def retry_message(message_id: int, db: DbSession, _: AdminUser):
     """Failed messages only (409 otherwise): back to the queue; the worker sends it within seconds."""
+    schema_check.require(db, MSG)
     message = db.get(WhatsAppMessage, message_id)
     if message is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Message not found")
@@ -227,6 +246,7 @@ def send_test(body: SendTestBody, db: DbSession, user: AdminUser):
     template ids and phone format first. template: upload_summary (default) or visit.
     400 if the API key or template id is not set."""
     recipient = _recipient_or_404(db, body.recipient_id)
+    schema_check.require(db, MSG)
     if not settings.KWIKENGAGE_API_KEY:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "KWIKENGAGE_API_KEY is not set")
     try:
@@ -308,6 +328,7 @@ def test_vendor_number(number_id: int, body: VendorTestBody, db: DbSession, user
     Works while alerts are disabled or the number is paused. 400 if the API key or template id is not set."""
     number = _vendor_number_or_404(db, number_id)
     vendor = _vendor_or_404(db, number.vendor_id)
+    schema_check.require(db, MSG)
     if not settings.KWIKENGAGE_API_KEY:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "KWIKENGAGE_API_KEY is not set")
     try:
@@ -378,6 +399,7 @@ def vendor_lead_alerts(
     page_size: PageSize = 20,
 ):
     """Why a vendor was or wasn't alerted about a lead: one row per (lead, vendor), newest first."""
+    schema_check.require(db, LEDGER)
     query = select(VendorLeadAlert)
     for column, value in ((VendorLeadAlert.vendor_id, vendor_id), (VendorLeadAlert.source, source),
                           (VendorLeadAlert.lead_key, lead_key), (VendorLeadAlert.state, state)):

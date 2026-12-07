@@ -2379,7 +2379,7 @@ Admins: everything. View-only: the GETs. Vendor and Dhruva logins: 403.
 
 | Method & path | What it does |
 |---|---|
-| `GET /whatsapp-alerts/status` | Settings check: `enabled`, `api_key_set` (the key is never returned), `upload_summary_template_id`, `visit_template_id`, `language`, `phone_format`, `worker_seconds`, `active_recipients`, `pending_messages`, `failed_messages`, `store_visit_alerts_started`, `store_visit_days` (7); for vendors: `vendor_lead_template_id`, `vendor_bulk_template_id`, `vendor_scan_seconds`, `vendor_new_lead_days` (7), `active_vendor_numbers`, `vendors_alerts_off`, `vendor_alerts_started` (`{source: {started_at, pairs}}`, see section 25) |
+| `GET /whatsapp-alerts/status` | Settings check: `schema_problems` (`{table: {missing_columns, fix}}` for an alert table still in an older shape, `{}` when all is well; while `crm_whatsapp_messages` has one, `pending_messages` / `failed_messages` are `null`), `enabled`, `api_key_set` (the key is never returned), `upload_summary_template_id`, `visit_template_id`, `language`, `phone_format`, `worker_seconds`, `active_recipients`, `pending_messages`, `failed_messages`, `store_visit_alerts_started`, `store_visit_days` (7); for vendors: `vendor_assignment_alerts_enabled` (`VENDOR_ASSIGNMENT_ALERTS_ENABLED`), `vendor_templates_required` (the same: the two vendor templates are needed only when it is on), `vendor_lead_template_id`, `vendor_bulk_template_id`, `vendor_scan_seconds`, `vendor_new_lead_days` (7), `active_vendor_numbers`, `vendors_alerts_off`, `vendor_alerts_started` (`{source: {started_at, pairs}}`, see section 25) |
 | `GET /whatsapp-alerts/recipients` | `[{id, name, phone, is_active}]`, by name. `phone` is E.164 (`+919845012345`) |
 | `POST /whatsapp-alerts/recipients` | Body `{name, phone, is_active?}`. Any Indian format or `+<country code>…`. 201; 422 bad number; 409 already on the list. Logged (`added`) |
 | `PATCH /whatsapp-alerts/recipients/{id}` | Body: any of `{name, phone, is_active}`; only the fields sent change. `is_active: false` pauses a number without removing it. 409 if the new number is already on the list. Logged with before / after: `paused` / `resumed` when only `is_active` changed, else `edited`; nothing changed = nothing logged |
@@ -2397,8 +2397,16 @@ lead; an upload summary's `lead_count` is {{2}}.
 `sent` means KwikEngage accepted the message (HTTP 2xx), not that WhatsApp delivered it.
 
 Schema: the app creates the tables (`create_all`); the vendor additions: `migrations/2026-12-04_vendor_whatsapp.sql`,
-then the store visit ledger: `migrations/2026-12-04_store_visit_alerts.sql`.
-Settings: `.env.example`.
+then `migrations/2026-12-07_vendor_lead_alerts_fix.sql`, then the store visit ledger:
+`migrations/2026-12-04_store_visit_alerts.sql`. Settings: `.env.example`.
+
+**A table in an older shape** (its migration not run yet) no longer gives a 500: the message log, retry
+and test sends (`crm_whatsapp_messages`) and `GET /vendor-lead-alerts` (`crm_vendor_lead_alerts`)
+answer **503** with the table, its missing columns and the migration to run; `GET /status` still
+answers, with `schema_problems`. At startup the server logs one ERROR line per table whose columns are
+missing (`Schema check: table … lacks columns …; run migrations/…`). Old message rows (kinds
+`vendor_lead` / `vendor_bulk`, from before December) list with every filter once the columns exist:
+the migration gives them `recipient_type` `admin` and no `lead_key`.
 
 ---
 
@@ -2777,6 +2785,22 @@ vendor**, by the automatic rules (sheet, branch, area, partner) or by an admin, 
 of that vendor** gets a WhatsApp template message, through the same outbox, worker, retries and delivery
 tracking as [section 20](#20-whatsapp-alerts-kwikengage) (`recipient_type: "vendor"` in the message log).
 
+**Off by default: `VENDOR_ASSIGNMENT_ALERTS_ENABLED=false`.** While it is false:
+
+- no "new lead assigned" alert is queued and nothing is recorded in `crm_vendor_lead_alerts`, whether
+  from an admin's assignment, a single add, an upload or the scan;
+- the scan doesn't read the assignments at all; it still runs every `VENDOR_ALERT_SCAN_SECONDS` for
+  the store visit check of [section 20](#20-whatsapp-alerts-kwikengage);
+- the two templates below aren't needed: `GET /whatsapp-alerts/status` returns
+  `vendor_assignment_alerts_enabled: false` and `vendor_templates_required: false`;
+- the vendors' numbers, their switches, test sends, store visit alerts and upload summaries work as
+  before.
+
+Set it to `true` to turn the alerts on. A source that never started starts at the next scan (go-live
+then: nothing before it alerts). A source that had started before (the setting was on, then off, then
+on again) keeps its go-live: assignments made while it was off are new pairs then, with the usual
+rules (automatic ones alert only for leads that arrived in the last 7 days).
+
 | What | Template | Parameters |
 |---|---|---|
 | One lead for the vendor | `KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID` | {{1}} vendor · {{2}} lead name (the phone when there is no name) · {{3}} lead phone · {{4}} city · {{5}} source · {{6}} date (IST, "4 Dec 2026") |
@@ -2827,12 +2851,22 @@ Dhruva logins: 403. Every change applies at once and is logged in `GET /whatsapp
 Vendor numbers also get the upload summary and store visit alerts of their Vendor → KOC leads
 (section 20); the switch turns those off too (the admins still get them).
 
-Settings: `KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID`, `KWIKENGAGE_VENDOR_BULK_TEMPLATE_ID`,
+Settings: `VENDOR_ASSIGNMENT_ALERTS_ENABLED` (default `false`), `KWIKENGAGE_VENDOR_LEAD_TEMPLATE_ID`, `KWIKENGAGE_VENDOR_BULK_TEMPLATE_ID`,
 `VENDOR_ALERT_SCAN_SECONDS` (it also runs the store visit check of section 20) (plus the section 20 ones: `WHATSAPP_ALERTS_ENABLED`, the API key,
 language, phone format).
 
 Schema: `migrations/2026-12-04_vendor_whatsapp.sql`. Run it **before** deploying: the new code reads two
-new columns of `crm_whatsapp_messages` (`recipient_type`, `lead_key`).
+new columns of `crm_whatsapp_messages` (`recipient_type`, `lead_key`). Then
+`migrations/2026-12-07_vendor_lead_alerts_fix.sql`: production's `crm_vendor_lead_alerts` was created on
+2026-12-03 by an earlier development version (columns `seen_at`, `queued`), and the first migration's
+`CREATE TABLE IF NOT EXISTS` leaves it so. The fix renames it to `crm_vendor_lead_alerts_old_shape`
+(0 rows) and creates the table the code uses; it does nothing when the table is already right.
+
+**The scan and the store visits:** each scan handles the sources one by one; a source that fails (for
+example this table in the old shape) is logged (`Vendor alerts scan: spin failed (crm_vendor_lead_alerts
+lacks …: run migrations/…)`) and tried again at the next scan, and the store visit check still runs.
+Until 2026-12-07 one failing source stopped the whole scan before the store visit check, so its go-live
+was never stored ("Not started yet").
 
 ---
 

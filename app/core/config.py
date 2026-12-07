@@ -147,6 +147,9 @@ class Settings(BaseSettings):
     # this often, and after each sheet sync; 0 = off: only the manual assignments and uploads alert
     # (app/services/vendor_alerts.py, shared_lead_alerts.py)
     VENDOR_ALERT_SCAN_SECONDS: int = Field(default=120, ge=0)
+    # Vendor "new lead assigned" alerts (app/services/vendor_alerts.py). false = none are queued, the scan
+    # doesn't look for new assignments (store visits still run) and their templates aren't needed
+    VENDOR_ASSIGNMENT_ALERTS_ENABLED: bool = False
     # Secret part of the delivery webhook URL given to KwikEngage:
     #   https://<your domain>/api/v1/whatsapp-alerts/webhook/delivery?token=<this>
     # Empty = the webhook is off.
