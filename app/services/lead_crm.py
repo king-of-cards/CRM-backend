@@ -9,14 +9,17 @@ Who has a lead (vendor_set):
   1. main vendor(s): the manual ones (crm_lead_assignments "added"; legacy: crm_lead_meta.vendor_id
      on the vendor-less row) if any, otherwise the main automatic vendor:
        sheet     – the sheet's "leads shared" column names a vendor
-       branch    – spin leads: the vendor set on the lead's branch (store)
+       branch    – spin leads: the lead's branch (store) vendor: the branch vendor rule whose dates
+                   contain the lead's received date (crm_branch_vendor_rules), else the vendor set on
+                   the branch (or its area rules)
        suggested – the vendors' area rules (pincode / city), see Vendor
-     spin only – the service rule: the automatic vendor is kept only when the lead's Other wedding
-     services name one of the vendor's services (settings.SPIN_VENDOR_SERVICES: Phodeo / OHP:
-     photography, videography; RJ: those or "Not Interested"); otherwise the lead gets no automatic
-     vendor (no falling through to the next rule). Manual vendors are never checked.
-  2. plus every partner rule that matches (PARTNER_RULES; first: the gifts vendor, Kraftyz, for spin
-     gift leads received on or after WEDDING_GIFTS_FROM) – "partner"; never replacing anyone
+     spin only – the service condition: the automatic vendor is kept only when the lead's Other
+     wedding services name one of the vendor's keywords (crm_vendor_service_conditions, edited by admins;
+     app/services/assignment_rules.py); otherwise the lead gets no automatic vendor (no falling through
+     to the next rule). Manual vendors are never checked.
+  2. spin only – plus every partner rule that matches (crm_partner_rules: keyword in the Other wedding
+     services, received date in the rule's dates; e.g. Kraftyz for "Wedding Gifts & Return Gifts") –
+     "partner"; never replacing anyone
   3. minus the vendors removed by hand (crm_lead_assignments "removed": removing sticks).
 Only active vendors come from rules; a vendor added by hand that was later deactivated keeps its name.
 
@@ -47,12 +50,13 @@ from app.models.vendor import Vendor
 SOURCES = ("spin", "whatsapp", "wedding", "wedding_planner")
 # Sources whose leads are never assigned to a vendor (no rules, no default vendor)
 UNASSIGNED_SOURCES = ("koc_to_dhruva",)
-# Sources whose gift leads go to the gifts vendor
+# Sources whose gift leads go to the gifts vendor (the settings fallback of the partner rules)
 GIFT_SOURCES = ("spin",)
 
 
 def gift_vendor_name() -> str | None:
-    """The vendor spin gift leads go to (WEDDING_GIFTS_VENDOR_NAME, read on every call), or None."""
+    """The vendor spin gift leads go to while crm_partner_rules has no rows (WEDDING_GIFTS_VENDOR_NAME,
+    read on every call), or None."""
     from app.core.config import settings
 
     return (settings.WEDDING_GIFTS_VENDOR_NAME or "").strip() or None
@@ -251,6 +255,7 @@ class LeadFacts:
     gift: bool = False
     received: datetime | None = None            # naive UTC: workflow created_at, or the upload's Created
     services: str | None = None                 # spin: the otherWeddingServices value ("A, B")
+    branch_id: int | str | None = None          # spin: the lead's branch (the branch vendor rules)
 
 
 # ── Service rule: which spin leads a vendor may get automatically ──────
@@ -259,8 +264,9 @@ SERVICE_RULE_SOURCES = ("spin",)
 
 
 def vendor_services(vendor_name: str) -> list[str] | None:
-    """The services (settings.SPIN_VENDOR_SERVICES, read on every call; names match any case) a
-    vendor gets spin leads for automatically, or None: no condition (vendor not in the setting)."""
+    """The settings fallback (used while crm_vendor_service_conditions has no rows): the services
+    (settings.SPIN_VENDOR_SERVICES, read on every call; names match any case) a vendor gets spin leads
+    for automatically, or None: no condition (vendor not in the setting)."""
     from app.core.config import settings
 
     wanted = vendor_name.strip().casefold()
@@ -278,23 +284,13 @@ def services_allow(vendor_name: str, services: str | None) -> bool:
     allowed = vendor_services(vendor_name)
     if allowed is None:
         return True
-    from app.api.v1.endpoints.spin_leads import split_services
+    from app.services.assignment_rules import terms_allow
 
-    parts = [_norm_text(p) for p in split_services(services)]
-    terms = [_norm_text(t) for t in allowed if str(t or "").strip()]
-    return any(t.strip() and t in p for p in parts for t in terms)
-
-
-@dataclass(frozen=True)
-class PartnerRule:
-    name: str
-    sources: tuple[str, ...]
-    vendor_name: Callable[[], str | None]       # the vendor, by name (active vendors only)
-    applies: Callable[[LeadFacts], bool]
+    return terms_allow(allowed, services)
 
 
 def gifts_from_utc() -> datetime:
-    """WEDDING_GIFTS_FROM (India time) as naive UTC."""
+    """WEDDING_GIFTS_FROM (India time) as naive UTC (the partner rules' settings fallback)."""
     from datetime import timedelta
 
     from app.core.config import settings
@@ -303,16 +299,6 @@ def gifts_from_utc() -> datetime:
     if value.tzinfo is not None:
         return value.astimezone(timezone.utc).replace(tzinfo=None)
     return value - timedelta(hours=5, minutes=30)
-
-
-def _gift_rule(facts: LeadFacts) -> bool:
-    return facts.gift and facts.received is not None and facts.received >= gifts_from_utc()
-
-
-# Add a rule here to give more partners their leads (each one is an extra vendor, never a replacement)
-PARTNER_RULES: list[PartnerRule] = [
-    PartnerRule("wedding_gifts", GIFT_SOURCES, gift_vendor_name, _gift_rule),
-]
 
 
 def _naive_utc(value: Any) -> datetime | None:
@@ -331,8 +317,12 @@ class Book:
         from app.models.hot_lead import CrmHotLead
         from app.models.lead_assignment import LeadAssignment
 
+        from app.services import assignment_rules
+
         self.source = source
         self.active, self.by_id = vendor_snapshot(session)
+        # Partner rules and service conditions (spin): admins edit them (assignment_rules)
+        self.rules = assignment_rules.rules(session) if source in assignment_rules.PARTNER_SOURCES else None
         wanted = None if keys is None else sorted({str(k) for k in keys})
         self.copies: dict[str, dict[int, LeadMeta]] = {}
         self.assigned: dict[str, list[LeadAssignment]] = {}
@@ -365,11 +355,20 @@ class Book:
         self.names = user_names(session, (m.updated_by for c in self.copies.values() for m in c.values()))
 
     def main_vendor(self, facts: LeadFacts) -> tuple[Vendor | None, str | None]:
-        """The main automatic vendor: sheet, then branch, then the area rules (active vendors)."""
+        """The main automatic vendor: sheet, then branch, then the area rules (active vendors). Branch, spin:
+        the branch vendor rule containing the lead's received date (assignment_rules), else the branch's
+        own vendor (branch_vendor_id: crm_branches.vendor_id or its area rules)."""
         sheet = vendor_by_name(self.active, facts.sheet_vendor)
         if sheet:
             return sheet, "sheet"
-        branch = self.by_id.get(facts.branch_vendor_id) if facts.branch_vendor_id is not None else None
+        branch_vendor_id = facts.branch_vendor_id
+        if self.rules is not None and facts.branch_id is not None:
+            from app.services.assignment_rules import NO_RULE
+
+            ruled = self.rules.branch_vendor_id(facts.branch_id, facts.received)
+            if ruled is not NO_RULE:
+                branch_vendor_id = ruled
+        branch = self.by_id.get(branch_vendor_id) if branch_vendor_id is not None else None
         if branch is not None and branch.is_active:
             return branch, "branch"
         suggested = suggest_vendor(self.active, facts.location, facts.pincode)
@@ -391,15 +390,14 @@ class Book:
         out: list[tuple[Vendor, str]] = [(v, "manual") for v in added]
         if not out:
             vendor, how = self.main_vendor(facts)
-            # Service rule: a spin lead whose services the automatic vendor doesn't take gets no
+            # Service condition: a spin lead whose services the automatic vendor doesn't take gets no
             # automatic vendor (no falling through to the next rule)
-            if vendor is not None and (self.source not in SERVICE_RULE_SOURCES
-                                       or services_allow(vendor.name, facts.services)):
+            if vendor is not None and (self.source not in SERVICE_RULE_SOURCES or self.rules is None
+                                       or self.rules.allows(vendor, facts.services)):
                 out.append((vendor, how))
-        for rule in PARTNER_RULES:
-            if self.source in rule.sources and rule.applies(facts):
-                vendor = vendor_by_name(self.active, rule.vendor_name())
-                if vendor is not None and all(v.id != vendor.id for v, _ in out):
+        if self.rules is not None:                        # partner rules (spin)
+            for vendor in self.rules.partner_vendors(facts.services, facts.received, self.active, self.by_id):
+                if all(v.id != vendor.id for v, _ in out):
                     out.append((vendor, "partner"))
         return [(v, how) for v, how in out if v.id not in removed]
 
@@ -483,7 +481,8 @@ def _rows(session: Session, model, source: str, keys: list[str] | None, order_by
 
 
 # Overall Update of a lead with several copies: the furthest one (converted if any vendor converted)
-STATUS_RANK = ("converted", "purchased_with_us", "interested", "will_call_back", "not_converted",
+STATUS_RANK = ("converted", "purchased_with_us", "interested", "will_call_back", "did_not_pick_call",
+               "not_converted",
                "purchased_elsewhere", "not_interested")
 
 
@@ -553,8 +552,12 @@ def _record(copies: list[LeadMeta]) -> Record | None:
 def records(session: Session, source: str, vendor_id: int | None = None) -> dict[str, Any]:
     """{lead key: CRM values}: overall (every copy of the lead merged: merge_copies), or with
     vendor_id only that vendor's copy. A lead without CRM details is missing (= Pending)."""
+    from app.core import request_memo
+
     if vendor_id is None:
         rows = _rows(session, LeadMeta, source, None)      # the same query as Book's (once per request)
+    elif request_memo.active():                            # GET: the cached table, this vendor's copies
+        rows = [m for m in _rows(session, LeadMeta, source, None) if m.copy_vendor_id == vendor_id]
     else:
         rows = session.exec(select(LeadMeta).where(LeadMeta.source == source,
                                                    LeadMeta.copy_vendor_id == vendor_id))
@@ -565,9 +568,14 @@ def records(session: Session, source: str, vendor_id: int | None = None) -> dict
 
 
 def hot_keys(session: Session, source: str, vendor_id: int | None = None) -> set[str]:
-    """Leads with a hot flag on any copy (vendor_id: on that vendor's copy)."""
+    """Leads with a hot flag on any copy (vendor_id: on that vendor's copy). GET requests: from the
+    whole table, kept until it changes (_rows)."""
+    from app.core import request_memo
     from app.models.hot_lead import CrmHotLead
 
+    if request_memo.active():
+        return {h.lead_key for h in _rows(session, CrmHotLead, source, None)
+                if vendor_id is None or h.vendor_id == vendor_id}
     query = select(CrmHotLead.lead_key).where(CrmHotLead.source == source)
     if vendor_id is not None:
         query = query.where(CrmHotLead.vendor_id == vendor_id)
@@ -613,6 +621,7 @@ def attach(
     gift: Callable[[dict], bool] | None = None,
     received: Callable[[dict], Any] | None = None,
     services: Callable[[dict], str | None] | None = None,
+    branch_id: Callable[[dict], Any] | None = None,
 ) -> list[dict]:
     """Return copies of `items`, each with its full "crm" object (the overall view and one entry per
     vendor; see for_viewer). One query per table for the whole page."""
@@ -628,7 +637,8 @@ def attach(
             facts = LeadFacts(str(k), location(item), pincode(item), sheet_vendor(item), branch_vendor(item),
                               bool(gift(item)) if gift is not None else False,
                               _naive_utc(received(item)) if received is not None else None,
-                              services(item) if services is not None else None)
+                              services(item) if services is not None else None,
+                              branch_id(item) if branch_id is not None else None)
             crm = book.crm(facts)
             marked = next(iter(book.hot.get(str(k), {}).values()), None)
             copy["follow_up_date"] = crm["follow_up_date"]
@@ -648,10 +658,11 @@ def crm_for_key(session: Session, source: str, lead_key: str, entries: list[tupl
 
 
 def facts_of(row: tuple) -> LeadFacts:
-    """rows: (lead_key, location, pincode, sheet_vendor[, branch_vendor_id[, is_gift[, received[, services]]]])."""
+    """rows: (lead_key, location, pincode, sheet_vendor[, branch_vendor_id[, is_gift[, received[, services
+    [, branch_id]]]]])."""
     return LeadFacts(str(row[0]), row[1], row[2], row[3], row[4] if len(row) > 4 else None,
                      bool(row[5]) if len(row) > 5 else False, _naive_utc(row[6]) if len(row) > 6 else None,
-                     row[7] if len(row) > 7 else None)
+                     row[7] if len(row) > 7 else None, row[8] if len(row) > 8 else None)
 
 
 def vendor_sets(session: Session, source: str, rows: Iterable[tuple]) -> dict[str, list[tuple[Vendor, str]]]:

@@ -90,11 +90,11 @@ class DhruvaRoleUploadTests(DhruvaTestBase, unittest.TestCase):
         self.assertEqual(sorted(numbers), ["9000000002", "9800000002"])
         self.assertEqual({(a.action, a.actor_user_id, a.actor_role) for a in acts},
                          {("created", self.users["dhruva"].id, "dhruva")})
-        # Duplicates of saved leads (any login's) are skipped, as for admins
+        # Saved leads (any login's) are already present, as for admins; only in-file repeats are duplicates
         again = self.preview("dhruva2").json()["counts"]
-        self.assertEqual((again["valid"], again["duplicates_by_reason"]["existing"]), (0, 8))
+        self.assertEqual((again["valid"], again["already_with_koc"], again["duplicates"]), (0, 6, 2))
         resend = self.call("dhruva2", "POST", "/leads/bulk", json={"leads": [{"name": "Asha Copy", "phones": "9800000001"}]})
-        self.assertEqual(resend.json()["duplicates_skipped"], 1)
+        self.assertEqual((resend.json()["duplicates_skipped"], resend.json()["already_with_koc"]), (0, 1))
 
     def test_bulk_save_refuses_koc_fields(self):
         for koc in ({"update_status": "interested"}, {"quoted_amount": 5000}, {"needs_intervention": True},

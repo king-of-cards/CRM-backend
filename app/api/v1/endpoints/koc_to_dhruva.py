@@ -31,6 +31,7 @@ from app.services.access import Viewer
 
 router = APIRouter(prefix="/koc-to-dhruva", tags=["koc to dhruva"])
 SOURCE = koc_dhruva.SOURCE
+RECEIVED_SORT = "received"     # sort=received: by when the lead was received (the created column)
 MAX_AMOUNT = 100_000_000
 
 
@@ -96,6 +97,8 @@ def _enrich(item: dict) -> dict:
 
 def _page(db, user, f: KocFilters, start: int, length: int, sort, order, flt: dict | None = None) -> dict:
     flt = _filters_for(db, user, f) if flt is None else flt
+    if sort == RECEIVED_SORT:                 # the list's "Received" column: the created column
+        sort = sl.default_sort()
     data = sl.merged_page(db, start, length, f.common.search, sort, order, f.branch, flt, use_cache=False,
                           flow=SOURCE)
     for item in data["items"]:
@@ -121,7 +124,8 @@ def list_leads(
     f: Filters,
     page: int = Query(1, ge=1),
     page_size: PageSize = 10,
-    sort: str | None = Query(None, description="Column name or additional_details.<key> (empty values last)"),
+    sort: str | None = Query(None, description="Column name, additional_details.<key> or received "
+                                                 "(empty values last); none: newest first"),
     order: Literal["asc", "desc"] = Query("asc"),
 ):
     """KOC -> Dhruva leads (workflow rows of any date; never CRM-uploaded spin leads) with this
@@ -305,7 +309,8 @@ class KocCrmUpdate(BaseModel):
     """Send only what changes; null clears a field. No vendor: these leads are never assigned."""
     model_config = ConfigDict(extra="forbid")
     update_status: Literal["converted", "not_converted", "purchased_elsewhere", "purchased_with_us",
-                           "will_call_back", "interested", "not_interested"] | None = None
+                           "will_call_back", "did_not_pick_call", "interested",
+                           "not_interested"] | None = None
     notes: str | None = Field(default=None, max_length=5000, description="Additional comments")
     quoted_amount: int | None = Field(default=None, ge=0, le=MAX_AMOUNT)
     quoted_date: date | None = None

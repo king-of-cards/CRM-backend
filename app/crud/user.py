@@ -83,12 +83,21 @@ def create_user(db: Session, data: UserCreate) -> User:
         if data.vendor_id is not None:
             db.add(VendorUser(user_id=user.id, vendor_id=data.vendor_id))
         db.commit()
+        _forget_links()
     except IntegrityError:
         # The email is the only unique column of crm_users
         db.rollback()
         raise EmailAlreadyRegistered() from None
     db.refresh(user)
     return user
+
+
+
+def _forget_links() -> None:
+    """A login's vendor link may have changed: access.viewer_for reads it again."""
+    from app.services import access
+
+    access.forget_links()
 
 
 def update_user(db: Session, user: User, changes: dict, vendor_id: int | None, *, link: bool) -> None:
@@ -127,6 +136,7 @@ def update_user(db: Session, user: User, changes: dict, vendor_id: int | None, *
         refresh_token.revoke_all_for_user(db, user.id)
     try:
         db.commit()
+        _forget_links()
     except IntegrityError:
         db.rollback()
         raise EmailAlreadyRegistered() from None
@@ -148,6 +158,7 @@ def delete_user(db: Session, user: User) -> None:
     db.exec(delete(VendorUser).where(col(VendorUser.user_id) == user.id))
     db.delete(user)
     db.commit()
+    _forget_links()
 
 
 def active_admin_count(db: Session) -> int:

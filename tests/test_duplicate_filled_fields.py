@@ -123,11 +123,14 @@ class OtherSectionsTests(KocTestBase):
         def vtk(**body):
             with self.logged_in("phodeo"):
                 return self.client.post(f"{API}/vendor-to-koc/leads", json=body)
+        # Vendor -> KOC: a saved phone is already present, whatever the other fields
         self.assertEqual(vtk(name="Asha", phone="9845070031", city="Pune").status_code, 201)
-        self.assertEqual(vtk(name="asha", phone="9845070031").status_code, 409)              # fewer fields
-        self.assertEqual(vtk(phone="9845070031", city="Pune", date="2026-12-01").status_code, 409)  # saved has no date
-        self.assertEqual(vtk(name="Meena", phone="9845070031").status_code, 201)            # another name
-        # Dhruva -> KOC: a duplicate is the same phone (last 10 digits), whatever the other fields
+        for body in ({"name": "asha", "phone": "9845070031"},
+                     {"phone": "9845070031", "city": "Pune", "date": "2026-12-01"},
+                     {"name": "Meena", "phone": "9845070031"}):                              # another name too
+            resp = vtk(**body)
+            self.assertEqual((resp.status_code, resp.json()["detail"]["code"]), (409, "already_with_koc"), body)
+        # Dhruva -> KOC: already present is the same phone (last 10 digits), whatever the other fields
         self.assertEqual(self.add(name="Ravi", venue="Hall", event_dates=["2026-12-04"], phones=["9845070041"]).status_code, 201)
         self.assertEqual(self.add(name="ravi", phones=["9845070041"]).status_code, 409)
         self.assertEqual(self.add(name="Other", phones=["+91 98450 70041"], venue="Other Hall").status_code, 409)

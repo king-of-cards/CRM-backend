@@ -14,7 +14,7 @@ VENDOR_CRM_FIELDS = {"update_status", "quoted_date", "quoted_amount", "conversio
                      "payout_amount", "notes", "follow_up_date"}
 VTK_VISIBLE_FIELDS = {"name", "phone", "city", "lead_date", "source", "update_status", "additional_comments",
                       "follow_up_date", "quoted_amount", "conversion_amount", "payout_percent", "payout_amount",
-                      "status_updated_at"}
+                      "status_updated_at", "store_visit"}
 
 
 def _text(value: Any) -> str | None:

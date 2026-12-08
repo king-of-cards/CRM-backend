@@ -43,7 +43,7 @@ from app.services.crm_leads.fields import (
 from app.services.branches import branches_by_id
 from app.services.lead_crm import active_vendors
 from app.services import hot_leads
-from app.services import lead_activity
+from app.services import lead_activity, vendor_alerts
 from app.services.stores import branch_names
 
 router = APIRouter(prefix="/crm-leads", tags=["crm leads (add, import, export)"])
@@ -184,7 +184,8 @@ def import_rows_into(db, source: str, rows: list, user) -> dict:
         if source == KOC:                       # never assigned: only the section's CRM details
             service.save_koc_crm(db, result["lead_key"], c.values, user.id, out=crm_rows)   # never a Spin lead
         else:
-            # Empty Assigned to: unassigned. "Automatic" on a spin gift lead: the gifts vendor (Kraftyz)
+            # Empty Assigned to: unassigned. "Automatic": the automatic vendor plus, on spin, the partner rules
+            # (app/services/assignment_rules.py, e.g. Kraftyz for gift leads)
             # Several vendors ("Phodeo, Kraftyz"): each gets the lead; the CRM values go to the first one's copy
             if service.save_assignment(db, source, result["lead_key"], c.assignment, user.id,
                                        empty_means_unassigned=True,
@@ -207,6 +208,10 @@ def import_rows_into(db, source: str, rows: list, user) -> dict:
     lead_activity.log_actions(db, entries, actor_user_id=user.id, actor_name=user.name, actor_role=user.role)
     if imported:
         service.clear_caches()
+        # WhatsApp alerts to the vendors the new leads went to: one summary per vendor (one lead: the
+        # per-lead message); leads that arrived more than 7 days ago don't alert (app/services/vendor_alerts.py)
+        vendor_alerts.on_new_leads(db, source, [r["lead_key"] for r in results if r.get("status") == "imported"],
+                                   trigger="import", actor_user_id=user.id)
     counts["imported"] = imported
     counts["skipped"] = counts["total"] - imported
     return {"source": source, "rows": results, "counts": counts}
@@ -232,9 +237,10 @@ def _export(source: str, format: str, columns, items, viewer) -> Response:
     return _file_response(content, media_type, tabular.filename(f"{source}-leads", ext))
 
 
-def _sheet_export(db, source: str, model, module, filters, sort: str, order: str, format: str, viewer) -> Response:
+def _sheet_export(db, source: str, model, module, filters, sort: str, order: str, format: str, viewer,
+                  search: str | None = None) -> Response:
     _check_cap(db.exec(select(func.count()).select_from(model).where(*filters)).one())
-    rows = db.exec(select(model).where(*filters).order_by(*module.ordering(sort, order))).all()
+    rows = db.exec(select(model).where(*filters).order_by(*module.ordering(sort, order, search))).all()
     items = module.attach_crm(db, [module._out(r) for r in rows])
     return _export(source, format, [*export_cols.SHEET_COLUMNS[source], export_cols.HOT_COLUMN], items, viewer)
 
@@ -250,7 +256,7 @@ def export_whatsapp(
 ):
     """Exactly the requesting user's International list: same filters (GET /whatsapp-leads) and sort."""
     return _sheet_export(db, "whatsapp", WhatsAppLead, whatsapp_ep, whatsapp_ep.build_filters(db, viewer, f),
-                         sort, order, format, viewer)
+                         sort, order, format, viewer, f.common.search)
 
 
 @router.get("/wedding/export")
@@ -264,7 +270,7 @@ def export_wedding(
 ):
     """Exactly the requesting user's Wedding list: same filters (GET /wedding-leads) and sort."""
     return _sheet_export(db, "wedding", WeddingLead, wedding_ep, wedding_ep.build_filters(db, viewer, f),
-                         sort, order, format, viewer)
+                         sort, order, format, viewer, f.common.search)
 
 
 @router.get("/wedding_planner/export")
@@ -278,7 +284,7 @@ def export_wedding_planner(
 ):
     """Exactly the requesting user's Wedding planner list: same filters (GET /wedding-plans) and sort."""
     return _sheet_export(db, "wedding_planner", WeddingPlan, planner_ep, planner_ep.build_filters(db, viewer, f),
-                         sort, order, format, viewer)
+                         sort, order, format, viewer, f.common.search)
 
 
 @router.get("/spin/export")
@@ -301,6 +307,7 @@ def _spin_flow_export(db, viewer, f, sort, order, format: str, flow: str) -> Res
     _check_cap(total)
     data = spin_ep.merged_page(db, 0, total, f.common.search, sort, order, f.branch, filters, use_cache=False,
                                flow=flow)
+    spin_ep.vendor_services_view(db, viewer, data, flow)   # vendor logins: only their services
     branches = list(branches_by_id(db).values())       # + the built-in stores, as the screen shows them
     return _export(flow, format, [*export_cols.spin_columns(data["columns"], branches), export_cols.HOT_COLUMN],
                    data["items"], viewer)
@@ -348,6 +355,9 @@ def add_lead(source: Source, body: AddBody, user: AdminUser, db: DbSession):
     lead_activity.log_action(db, source=source, lead_key=service.lead_key_of(source, lead), action="created",
         field="lead", old=None, new="created", actor_user_id=user.id, actor_name=user.name, actor_role=user.role)
     service.clear_caches()
+    # WhatsApp alert to the lead's vendors (an admin's single add: always)
+    vendor_alerts.on_new_leads(db, source, [service.lead_key_of(source, lead)], trigger="added",
+                               actor_user_id=user.id, manual=True)
     warnings = [{"type": "other_source", "sources": others}] if others else []
     if duplicate:
         warnings.append({"type": "duplicate_allowed", "duplicate": duplicate})

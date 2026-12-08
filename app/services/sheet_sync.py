@@ -94,16 +94,32 @@ IST = timezone(timedelta(hours=5, minutes=30))
 _SUBMITTED_RE = re.compile(r"^\s*(\d{1,2})/(\d{1,2})/(\d{4}),?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?")
 
 
+def _ist_to_utc(year: int, month: int, day: int, hour: int, minute: int, second: int) -> datetime | None:
+    """An India date and time as UTC, or None when it isn't a real date. Hour 24 (the sheet writes
+    "24:39:25" for 39 minutes past midnight) is 00:mm:ss on the next day."""
+    next_day = hour == 24
+    try:
+        value = datetime(year, month, day, 0 if next_day else hour, minute, second, tzinfo=IST)
+    except ValueError:
+        return None
+    return (value + timedelta(days=1) if next_day else value).astimezone(timezone.utc)
+
+
 def parse_submitted(text: str) -> datetime | None:
-    """'26/07/2026, 13:46:32 IST' (day/month/year, India time) -> UTC datetime."""
+    """'26/07/2026, 13:46:32 IST' (day/month/year, India time) -> UTC datetime. Hour 24 =
+    midnight of the next day ('17/08/2026, 24:39:25 IST' -> 18 Aug 00:39:25 IST)."""
     m = _SUBMITTED_RE.match(text or "")
     if not m:
         return None
     day, month, year, hour, minute, second = (int(g) if g else 0 for g in m.groups())
-    try:
-        return datetime(year, month, day, hour, minute, second, tzinfo=IST).astimezone(timezone.utc)
-    except ValueError:
-        return None
+    return _ist_to_utc(year, month, day, hour, minute, second)
+
+
+def _same_time(a: datetime | None, b: datetime | None) -> bool:
+    """Equal instants; a naive value (as MySQL returns it) is UTC."""
+    def utc(v):
+        return v.astimezone(timezone.utc).replace(tzinfo=None) if v is not None and v.tzinfo else v
+    return utc(a) == utc(b)
 
 
 _EVENT_FORMATS = (
@@ -202,7 +218,8 @@ def sync_whatsapp(session: Session, source: str, run: SheetSyncRun) -> None:
                 )
             )
             run.inserted += 1
-        elif lead.row_hash != row_hash or lead.is_deleted:
+        elif lead.row_hash != row_hash or lead.is_deleted or not _same_time(lead.submitted_at,
+                                                                            parse_submitted(submitted_text)):
             lead.country = country
             lead.phone = phone
             lead.event_date_text = event_text
@@ -236,15 +253,13 @@ _FORM_TIMESTAMP_RE = re.compile(r"^\s*(\d{1,2})/(\d{1,2})/(\d{4})\s+(\d{1,2}):(\
 
 
 def parse_form_timestamp(text: str) -> datetime | None:
-    """Google Form timestamp '10/11/2026 0:37:00' (month/day/year, India time) -> UTC."""
+    """Google Form timestamp '10/11/2026 0:37:00' (month/day/year, India time) -> UTC (hour 24:
+    midnight of the next day, as parse_submitted)."""
     m = _FORM_TIMESTAMP_RE.match(text or "")
     if not m:
         return None
     month, day, year, hour, minute, second = (int(g) if g else 0 for g in m.groups())
-    try:
-        return datetime(year, month, day, hour, minute, second, tzinfo=IST).astimezone(timezone.utc)
-    except ValueError:
-        return None
+    return _ist_to_utc(year, month, day, hour, minute, second)
 
 
 def normalize_indian_phone(text: str) -> str | None:
@@ -277,6 +292,8 @@ def parse_budget(text: str) -> int | None:
 
 # Each field -> header names it can come from (compared without case, spaces or punctuation).
 # The sheet has two sets of columns; for each row the first non-empty one wins.
+UNTITLED_FIRST_COLUMN = "Column 1"     # google_sheets.read_sheet's name for an empty first header
+
 _WEDDING_FIELDS = {
     "timestamp": ["timestamp"],
     "email": ["emailaddress", "email"],
@@ -314,6 +331,11 @@ def sync_wedding(session: Session, source: str, run: SheetSyncRun) -> None:
     cols = {field: _columns_for(data["columns"], names) for field, names in _WEDDING_FIELDS.items()}
     if not cols["phone"] and not cols["name"]:
         raise ValueError(f"No name or phone column found. Columns: {', '.join(data['columns'])}")
+    # No "Timestamp" header: the form's timestamp column is the untitled first column ("Column 1",
+    # see google_sheets.read_sheet). It gives the submitted time only; the lead key keeps using the
+    # "Timestamp" header's text (none here), so existing leads keep their keys and CRM details.
+    untitled = (data["columns"][0] if not cols["timestamp"] and data["columns"]
+                and data["columns"][0] == UNTITLED_FIRST_COLUMN else None)
 
     # 1. Read and clean every row
     parsed: list[dict[str, Any]] = []
@@ -324,8 +346,9 @@ def sync_wedding(session: Session, source: str, run: SheetSyncRun) -> None:
         parsed.append(
             {
                 "row": row["_row"],
-                "timestamp_text": v["timestamp"],
-                "submitted_at": parse_form_timestamp(v["timestamp"]),
+                "timestamp_text": v["timestamp"],             # the lead key (see above)
+                "submitted_at": parse_form_timestamp(v["timestamp"] or
+                                                     (str(row.get(untitled, "")).strip() if untitled else "")),
                 "name": v["name"] or None,
                 "email": v["email"].lower() or None,
                 "phone_raw": v["phone"] or None,

@@ -20,8 +20,7 @@ from app.models.vendor import Vendor
 from app.models.wedding_lead import WeddingLead
 from app.models.wedding_plan import WeddingPlan
 from app.models.whatsapp_lead import WhatsAppLead
-from app.services.lead_filters import UPDATE_VALUES
-from app.services import access, lead_crm
+from app.services import access, kpis, lead_crm
 
 logger = logging.getLogger(__name__)
 
@@ -182,13 +181,26 @@ def update_vendor(vendor_id: int, body: VendorPatch, _: AdminUser, db: DbSession
 
 # ── Statistics ─────────────────────────────────────────────────────────
 def _spin_rows(db: Session) -> list[tuple]:
-    """(lead id, location, pincode, None, branch vendor id, is_gift, received, services) for every lead in spin:
+    """(lead id, location, pincode, None, branch vendor id, is_gift, received, services, branch id) for every
+    lead in spin:
     the live workflow rows (spin_leads.spin_filter) and the CRM's own (crm-<id>, any date, archived
-    ones left out). is_gift + received: the gifts partner rule (lead_crm.PARTNER_RULES); services (the
-    otherWeddingServices value): the service rule (lead_crm.services_allow). Loaded once per GET request."""
-    from app.core import request_memo
+    ones left out). services (the otherWeddingServices value) + received: the partner rules and service
+    conditions (app/services/assignment_rules.py). GET requests: loaded once and kept until the CRM spin
+    leads, the branches or the workflow table change (data_version); other callers read it fresh."""
+    from app.core import data_version, request_memo
 
-    return list(request_memo.get(("vendors._spin_rows", db), lambda: _load_spin_rows(db)))
+    def load():
+        if not request_memo.active():
+            return _load_spin_rows(db)
+        return response_cache.get_versioned(
+            ("access", "vendors._spin_rows"),
+            lambda: data_version.version(db, SPIN_ROW_TABLES), lambda: tuple(_load_spin_rows(db)))
+
+    return list(request_memo.get(("vendors._spin_rows", db), load))
+
+
+# What _load_spin_rows reads: CRM spin leads, branches (city, vendor) and the workflow spin_lead table
+SPIN_ROW_TABLES = ("crm_spin_leads", "crm_branches", "workflow")
 
 
 def _load_spin_rows(db: Session) -> list[tuple]:
@@ -201,9 +213,9 @@ def _load_spin_rows(db: Session) -> list[tuple]:
         branch = branches.get(str(lead.branch_id)) if lead.branch_id is not None else None
         added.append((lead.lead_key, (branch or {}).get("city"), crm_spin_leads.pincode_of(lead), None,
                       (branch or {}).get("vendor_id"), crm_spin_leads.is_gift(lead), lead.created_at,
-                      crm_spin_leads.services_of(lead)))
+                      crm_spin_leads.services_of(lead), lead.branch_id))
     workflow = [(*r[:5], bool(r[5]) if len(r) > 5 else False, r[6] if len(r) > 6 else None,
-                 r[7] if len(r) > 7 else None)
+                 r[7] if len(r) > 7 else None, r[8] if len(r) > 8 else None)
                 for r in _workflow_spin_rows(db)]
     return workflow + added
 
@@ -250,6 +262,7 @@ def _workflow_spin_rows(db: Session) -> list[tuple]:
                     bool(r[4]),                     # gift lead
                     r[5] if sl._created_column(table) is not None else None,   # received (created_at)
                     r[6],                           # otherWeddingServices (service rule)
+                    r[3] if branch_expr is not None else None,   # branch id (branch vendor rules)
                 )
             )
         return out
@@ -283,7 +296,7 @@ def _build_stats() -> dict:
         }
 
         blank = lambda: {  # noqa: E731
-            "leads": 0, "pending": 0, **dict.fromkeys(UPDATE_VALUES, 0),
+            "leads": 0, "total": 0, **dict.fromkeys(kpis.STATUSES, 0),     # the statuses add up to total
             "quoted": 0, "quoted_value": 0, "converted_value": 0,
             "by_source": defaultdict(int),
         }
@@ -296,8 +309,9 @@ def _build_stats() -> dict:
                     continue
                 s = per_vendor[info["vendor"]["name"]]
                 s["leads"] += 1
+                s["total"] += 1
                 s["by_source"][source] += 1
-                s[info["update_status"] or "pending"] += 1
+                s[kpis.status_key(info["update_status"])] += 1
                 if info["quoted_amount"] or info["quoted_date"]:
                     s["quoted"] += 1
                     s["quoted_value"] += info["quoted_amount"] or 0

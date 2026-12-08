@@ -60,15 +60,34 @@ class DhruvaOnly(Exception):
     """A Dhruva login: it may only use the Dhruva leads section."""
 
 
+LINK_SECONDS = 30                 # how long a login's vendor (crm_vendor_users) is reused
+
+
+def _linked_vendor(db: Session, user_id: int) -> int | None:
+    """The vendor of a login (None: not linked), read at most once per LINK_SECONDS per process
+    (response_cache key ("login", user id)). Link changes in this process clear it at once
+    (forget_links); other processes see them within LINK_SECONDS."""
+    def build():
+        link = db.get(VendorUser, user_id)
+        return link.vendor_id if link is not None else None
+
+    return response_cache.get(("login", user_id), build, fresh=LINK_SECONDS, stale=LINK_SECONDS)
+
+
+def forget_links() -> None:
+    """After a login's vendor link changes (users, vendor logins)."""
+    response_cache.clear("login")
+
+
 def viewer_for(db: Session, user: User) -> Viewer:
     if user.role in (Role.ADMIN.value, Role.VIEWER.value):
         return Viewer(user, None)
     if user.role == Role.DHRUVA.value:
         raise DhruvaOnly()
-    link = db.get(VendorUser, user.id)
-    if link is None:
+    vendor_id = _linked_vendor(db, user.id)
+    if vendor_id is None:
         raise NotLinked()
-    return Viewer(user, link.vendor_id)
+    return Viewer(user, vendor_id)
 
 
 DHRUVA_SECTION_SOURCES = ("koc_to_dhruva",)
@@ -184,3 +203,4 @@ def forget() -> None:
 
     response_cache.clear("access")
     request_memo.clear()
+    forget_links()

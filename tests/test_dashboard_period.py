@@ -136,11 +136,13 @@ class DashboardPeriodTest(ApiTestBase, unittest.TestCase):
 
     def test_totals_are_the_leads_that_arrived_in_the_period(self):
         o = self.overview(date_from="2026-11-01", date_to="2026-11-10")
-        self.assertEqual(o["totals"], {"spin": 1, "whatsapp": 0, "wedding": 2, "wedding_planner": 0, "all": 3})
+        # WhatsApp: the lead without a sheet timestamp arrived when first seen (NOW, in this period)
+        self.assertEqual(o["totals"], {"spin": 1, "whatsapp": 1, "wedding": 2, "wedding_planner": 0, "all": 4})
         self.assertEqual(o["totals"], o["new_in_period"])
-        # Default period (18 Oct - 16 Nov): October, September and the lead with no date are left out
+        # Default period (18 Oct - 16 Nov): October and September are left out; the lead without a
+        # timestamp counts from when it was first seen
         default = self.overview()
-        self.assertEqual(default["totals"], {"spin": 3, "whatsapp": 2, "wedding": 2, "wedding_planner": 1, "all": 8})
+        self.assertEqual(default["totals"], {"spin": 3, "whatsapp": 3, "wedding": 2, "wedding_planner": 1, "all": 9})
 
     def test_removed_kpis_and_kept_ones(self):
         for params in ({"date_from": "2026-11-10", "date_to": "2026-11-16"}, {"period": "all"}):
@@ -217,7 +219,7 @@ class DashboardPeriodTest(ApiTestBase, unittest.TestCase):
         # Every lead the viewer can see, also the one without an arrival date
         self.assertEqual(o["totals"], {"spin": 3, "whatsapp": 3, "wedding": 3, "wedding_planner": 2, "all": 11})
         dated = sum(p[s] for p in o["trend"] for s in ("spin", "whatsapp", "wedding", "wedding_planner"))
-        self.assertEqual(dated, 10)                                  # the undated lead has no month
+        self.assertEqual(dated, 11)                  # the lead without a timestamp: when first seen
         self.assertEqual(o["not_filtered"], [])
         # The same as the lists without dates (they mean all time)
         for source, url in (("whatsapp", "/whatsapp-leads"), ("wedding", "/wedding-leads"), ("wedding_planner", "/wedding-plans")):
@@ -289,7 +291,9 @@ class DashboardPeriodTest(ApiTestBase, unittest.TestCase):
                     "conversion_count": conversion[0], "conversion_total": conversion[1],
                     "payout_count": 0, "payout_total": 0,
                     "conversion_amount_count": converted_amount[0], "conversion_amount_total": converted_amount[1],
-                    "quotes_count": quoted[0], "hot_count": hot_count}
+                    "quotes_count": quoted[0], "hot_count": hot_count,
+                    # the other Update values (none here): with the ones above they add up to total
+                    "will_call_back": 0, "did_not_pick_call": 0, "purchased_elsewhere": 0, "purchased_with_us": 0, "not_converted": 0}
 
         overview = self.overview(date_from="2026-11-10", date_to="2026-11-16")
         o = overview["outcomes"]

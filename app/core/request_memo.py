@@ -12,7 +12,8 @@ The worker threads FastAPI runs endpoints and dependencies in get a copy of the 
 which points to the same dict.
 """
 import logging
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
@@ -46,6 +47,17 @@ def has(key: Hashable) -> bool:
 def active() -> bool:
     """Inside a GET / HEAD request (the memo exists)."""
     return _memo.get() is not None
+
+
+@contextmanager
+def scope() -> Iterator[None]:
+    """A memo for background work outside a request (the cache warm-up): it then reads and fills the
+    same caches a GET request would."""
+    token = _memo.set({})
+    try:
+        yield
+    finally:
+        _memo.reset(token)
 
 
 def clear() -> None:

@@ -26,6 +26,7 @@ from contextlib import contextmanager  # noqa: E402
 from datetime import date, datetime, timezone  # noqa: E402
 from unittest import mock  # noqa: E402
 
+from fastapi import HTTPException  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from openpyxl import Workbook, load_workbook  # noqa: E402
 from sqlalchemy import BigInteger, Column, MetaData, Table, inspect  # noqa: E402
@@ -48,8 +49,10 @@ from app.models.wedding_lead import WeddingLead  # noqa: E402
 from app.models.wedding_plan import WeddingPlan  # noqa: E402
 from app.models.whatsapp_lead import WhatsAppLead  # noqa: E402
 from app.services import also_in  # noqa: E402
+from app.services import lead_filters  # noqa: E402
 from app.services import branches as branch_service  # noqa: E402
 from app.services import phones  # noqa: E402
+from app.services import vendor_alerts  # noqa: E402
 from app.services.crm_leads import service, tabular  # noqa: E402
 from app.services.lead_crm import seed_vendors  # noqa: E402
 from app.services.stores import STORES  # noqa: E402
@@ -120,9 +123,10 @@ def workflow_details(row: dict) -> dict:
 
 
 def fake_list_spin_leads(_admin=None, page=1, page_size=50, search=None, sort=None, order="asc", branch=None,
-                         filters=None, offset=None, limit=None, keys_only=False, flow="spin"):
+                         filters=None, offset=None, limit=None, keys_only=False, flow="spin", ranked=False,
+                         sort_values=False, count=True):
     start = (page - 1) * page_size if offset is None else offset
-    count = page_size if limit is None else limit
+    size = page_size if limit is None else limit
     if flow == spin_ep.KOC_TO_DHRUVA:          # KOC -> Dhruva: its rule over every live row (listed or not)
         rows = [r for r in WORKFLOW_ROWS if spin_ep.koc_reason(workflow_details(r)) and spin_ep.is_live(r["created_at"])]
     else:
@@ -137,9 +141,14 @@ def fake_list_spin_leads(_admin=None, page=1, page_size=50, search=None, sort=No
                 and (not filters.get("event_to") or r["additional_details.occasionDate"][:10] <= filters["event_to"])]
     if filters and filters.get("no_workflow"):
         rows = []
-    if (search or "").strip():                                   # any field contains (any case)
+    if (search or "").strip():          # any field contains (any case), phone digits, branch city (as the SQL)
         term = search.strip().casefold()
-        rows = [r for r in rows if any(term in str(v).casefold() for v in r.values() if v is not None)]
+        branch_ids = {str(i) for i in (filters or {}).get("search_branch_ids") or ()}
+        skip = "additional_details.otherWeddingServices" if (filters or {}).get("search_skip_services") else None
+        service_keys = {str(k) for k in (filters or {}).get("search_service_keys") or ()}
+        rows = [r for r in rows if any(term in str(v).casefold() for k, v in r.items() if v is not None and k != skip)
+                or lead_filters.phone_matches(r.get("phone"), search) or str(r.get("branch_id")) in branch_ids
+                or str(r["id"]) in service_keys]
     if filters and filters.get("budget"):                        # exact budget value
         rows = [r for r in rows if str(r.get("additional_details.estimatedBudgetPerCard")) == str(filters["budget"])]
     if filters and filters.get("other_services"):                # Other wedding services contains (any case)
@@ -162,8 +171,24 @@ def fake_list_spin_leads(_admin=None, page=1, page_size=50, search=None, sort=No
         rows = [r for r in rows if str(r.get("branch_id")) == str(branch)]
     if keys_only:
         return {"keys": [str(r["id"]) for r in rows], "total": len(rows)}
-    items = [{k: v for k, v in r.items() if k != "listed"} for r in rows[start:start + count]]
-    return {"columns": WORKFLOW_COLUMNS, "items": items, "total": len(rows),
+    if sort_values:                     # as the SQL: timestamps as naive UTC, range keys as their first number
+        if sort not in {c["name"] for c in WORKFLOW_COLUMNS} | {"created_at"}:
+            raise HTTPException(400, "Invalid sort column")
+
+        def sort_value(r):
+            value = r.get(sort)
+            if sort in ("created_at", "consent_at"):
+                return spin_ep.to_naive_utc(value)
+            if sort.split(".")[-1] in spin_ep.RANGE_SORT_KEYS:
+                return spin_ep.first_number(value)
+            return value
+        return {"values": [(str(r["id"]), sort_value(r)) for r in rows], "total": len(rows)}
+    if ranked:
+        ranks = [(str(r["id"]), lead_filters.name_rank(r.get("name"), search or ""), spin_ep.to_naive_utc(r["created_at"]))
+                 for r in rows]
+        return {"ranked": ranks, "total": len(ranks)}
+    items = [{k: v for k, v in r.items() if k != "listed"} for r in rows[start:start + size]]
+    return {"columns": WORKFLOW_COLUMNS, "items": items, "total": len(rows) if count else None,
             "page": page, "page_size": page_size, "branch_column": "branch_id"}
 
 
@@ -204,8 +229,14 @@ def fake_workflow_spin_rows(db):
         branch = branches.get(str(r["branch_id"])) if r.get("branch_id") is not None else None
         out.append((str(r["id"]), (branch or {}).get("city"), r.get("additional_details.pincode"), None,
                     (branch or {}).get("vendor_id"), is_gift_row(r), r["created_at"],
-                    r.get("additional_details.otherWeddingServices")))
+                    r.get("additional_details.otherWeddingServices"), r.get("branch_id")))
     return out
+
+
+def fake_workflow_details(keys) -> dict:
+    """What vendor_alerts._workflow_details reads from PostgreSQL: {id: (name, phone)}."""
+    keys = {str(k) for k in keys}
+    return {str(r["id"]): (r.get("name"), r.get("phone")) for r in WORKFLOW_ROWS if str(r["id"]) in keys}
 
 
 def xlsx_file(rows: list[list]) -> bytes:
@@ -262,6 +293,7 @@ class ApiTestBase:
             mock.patch.object(service, "workflow_phones", fake_workflow_phones),
             mock.patch.object(vendors_ep, "_workflow_spin_rows", fake_workflow_spin_rows),
             mock.patch.object(also_in, "_workflow_index", fake_workflow_index),
+            mock.patch.object(vendor_alerts, "_workflow_details", fake_workflow_details),
         ]
         for p in self.patches:
             p.start()

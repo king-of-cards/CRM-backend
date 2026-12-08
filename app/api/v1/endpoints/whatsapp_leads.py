@@ -18,7 +18,7 @@ from app.services import access, also_in, kpis, lead_crm, lead_filters
 router = APIRouter(prefix="/whatsapp-leads", tags=["whatsapp-leads"])
 
 SORTABLE = {
-    "submitted_at": WhatsAppLead.submitted_at,
+    "submitted_at": lead_filters.received_at(WhatsAppLead),     # blank timestamp: first seen
     "event_date": WhatsAppLead.event_date,
     "country": WhatsAppLead.country,
     "phone": WhatsAppLead.phone,
@@ -81,7 +81,7 @@ def list_whatsapp_leads(
     filters = build_filters(db, viewer, f)
     total = db.exec(select(func.count()).select_from(WhatsAppLead).where(*filters)).one()
     rows = db.exec(
-        select(WhatsAppLead).where(*filters).order_by(*ordering(sort, order))
+        select(WhatsAppLead).where(*filters).order_by(*ordering(sort, order, f.common.search))
         .offset((page - 1) * page_size).limit(page_size)
     ).all()
     items = [lead_crm.for_viewer(i, viewer) for i in attach_crm(db, [_out(r) for r in rows])]   # vendors: own copy
@@ -103,7 +103,7 @@ def build_filters(db, viewer, f: WhatsAppFilters) -> list:
     if c.period is not None:
         # Arrived in the period (IST days): submitted_at is stored in UTC
         start, end = c.period.utc_bounds()
-        filters += [WhatsAppLead.submitted_at >= start, WhatsAppLead.submitted_at < end]
+        filters += [lead_filters.received_at(WhatsAppLead) >= start, lead_filters.received_at(WhatsAppLead) < end]
     if c.event_from is not None:
         filters.append(WhatsAppLead.event_date >= c.event_from)
     if c.event_to is not None:
@@ -119,7 +119,9 @@ def build_filters(db, viewer, f: WhatsAppFilters) -> list:
     return filters
 
 
-def ordering(sort: str, order: str) -> list:
+def ordering(sort: str, order: str, search: str | None = None) -> list:
+    if search:                                    # relevance while searching (lead_filters.search_order)
+        return lead_filters.search_order(search, None, lead_filters.received_at(WhatsAppLead), WhatsAppLead.id)
     # Rows without a value go last in both directions; id keeps the order stable
     column = SORTABLE[sort]
     return [column.is_(None), column.desc() if order == "desc" else column.asc(), WhatsAppLead.id.desc()]
@@ -138,7 +140,7 @@ def whatsapp_lead_stats(viewer: LeadViewer, db: DbSession, f: Filters):
 
     total = db.exec(select(func.count()).select_from(WhatsAppLead).where(active)).one()
     last_7_days = db.exec(
-        select(func.count()).select_from(WhatsAppLead).where(active, WhatsAppLead.submitted_at >= now - timedelta(days=7))
+        select(func.count()).select_from(WhatsAppLead).where(active, lead_filters.received_at(WhatsAppLead) >= now - timedelta(days=7))
     ).one()
     upcoming_events = db.exec(
         select(func.count()).select_from(WhatsAppLead).where(active, WhatsAppLead.event_date >= date.today())

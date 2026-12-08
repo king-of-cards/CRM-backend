@@ -1,11 +1,14 @@
-"""The six KPIs shown on every lead screen and the dashboards, computed the same way everywhere.
+"""The KPIs shown on every lead screen and the dashboards, computed the same way everywhere.
 
     total              leads counted
-    pending            no Update yet (update_status empty, or no CRM details at all)
-    interested         Update is "interested"
-    not_interested     Update is "not_interested"
+    pending            no Update yet (update_status empty, or no CRM details at all); an Update
+                       value outside STATUSES is counted here too, so the 9 counts below add up to total
+    interested, will_call_back, did_not_pick_call, not_interested, purchased_elsewhere, purchased_with_us,
+    converted, not_converted
+                       leads with that Update (with pending: one count per Update value; their
+                       sum is always total)
     quoted_count       leads with a quoted amount, and quoted_total: their sum (rupees)
-    converted          Update is "converted", and converted_pct: of total, 1 decimal (null with 0 leads)
+    converted_pct      converted, of total, 1 decimal (null with 0 leads)
     conversion_count   leads with a conversion amount, and conversion_total: their sum (rupees)
     payout_count       leads with a payout (commission), and payout_total: their sum (rupees)
 
@@ -20,27 +23,42 @@ from sqlmodel import Session, select
 
 from app.models.lead_meta import LeadMeta
 
-KEYS = ("total", "pending", "interested", "not_interested", "quoted_count", "quoted_total",
+# Every Update value, pending first: their counts add up to total
+STATUSES = ("pending", "interested", "will_call_back", "did_not_pick_call", "not_interested", "purchased_elsewhere",
+            "purchased_with_us", "converted", "not_converted")
+KEYS = ("total", "pending", "interested", "will_call_back", "did_not_pick_call", "not_interested", "purchased_elsewhere",
+        "purchased_with_us", "not_converted", "quoted_count", "quoted_total",
         "converted", "converted_pct", "conversion_count", "conversion_total", "payout_count", "payout_total")
+
+
+def status_key(value) -> str:
+    """The STATUSES key a lead's Update counts under: empty and unknown values are pending."""
+    value = getattr(value, "value", value)               # an UpdateStatus enum member
+    return value if value in STATUSES and value != "pending" else "pending"
+
+
+def status_counts(values: Iterable[Any]) -> dict[str, int]:
+    """{status: count} over Update values (None = pending), every STATUSES key present."""
+    counts = dict.fromkeys(STATUSES, 0)
+    for value in values:
+        counts[status_key(value)] += 1
+    return counts
 
 
 def compute(records: Iterable[Any], payout: bool = True) -> dict:
     """records: one per lead; None = no CRM details (Pending, no amounts).
     payout=False: without payout_count / payout_total (the Dhruva sections have no payout yet)."""
-    total = pending = interested = not_interested = converted = 0
+    total = 0
+    counts = dict.fromkeys(STATUSES, 0)
     quoted: list[int] = []
     conversion: list[int] = []
     payouts: list[int] = []
     for r in records:
         total += 1
         if r is None:
-            pending += 1
+            counts["pending"] += 1
             continue
-        status = r.update_status
-        pending += not status
-        interested += status == "interested"
-        not_interested += status == "not_interested"
-        converted += status == "converted"
+        counts[status_key(r.update_status)] += 1
         if r.quoted_amount is not None:
             quoted.append(r.quoted_amount)
         if r.conversion_amount is not None:
@@ -50,13 +68,10 @@ def compute(records: Iterable[Any], payout: bool = True) -> dict:
             payouts.append(r.payout_amount)
     return {
         "total": total,
-        "pending": pending,
-        "interested": interested,
-        "not_interested": not_interested,
+        **counts,
         "quoted_count": len(quoted),
         "quoted_total": sum(quoted),
-        "converted": converted,
-        "converted_pct": round(converted / total * 100, 1) if total else None,
+        "converted_pct": round(counts["converted"] / total * 100, 1) if total else None,
         "conversion_count": len(conversion),
         "conversion_total": sum(conversion),
         **({"payout_count": len(payouts), "payout_total": sum(payouts)} if payout else {}),

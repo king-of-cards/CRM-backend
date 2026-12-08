@@ -5,7 +5,9 @@ The 12 stores below come from the workflow database's spin_branch table (export 
 page. import_from_workflow() adds any new spin_branch rows automatically.
 
 Vendor of a branch (and so of its spin leads):
-  - the vendor picked for the branch on the Branches page, if any;
+  - the branch vendor rule whose dates contain the lead's received date (crm_branch_vendor_rules,
+    app/services/assignment_rules.py; applied in lead_crm.Book.main_vendor), if any;
+  - else the vendor picked for the branch on the Branches page (vendor_id below), if any;
   - otherwise AUTOMATIC: the vendors' area rules applied to the branch's name and city
     (RJ: Chamrajpet; Phodeo: Bangalore; OHP: everything else). So a new store in
     Bangalore goes to Phodeo by itself, and changing a vendor's rules updates its branches.

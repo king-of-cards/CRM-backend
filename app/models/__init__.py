@@ -17,5 +17,13 @@ from app.models.vendor_to_koc import VendorToKocLead  # noqa: F401
 from app.models.koc_dhruva_lead import KocDhruvaLead  # noqa: F401
 from app.models.lead_assignment import LeadAssignment  # noqa: F401
 from app.models.dhruva import DhruvaEventDate, DhruvaLead, DhruvaPhone  # noqa: F401
-from app.models.whatsapp_alert import WhatsAppMessage, WhatsAppRecipient, WhatsAppWebhookEvent  # noqa: F401
+from app.models.kwik_contact import KwikContact  # noqa: F401
+from app.models.assignment_rule import (  # noqa: F401
+    AssignmentRuleLog, BranchVendorRule, CrmPartnerRule, VendorServiceCondition,
+)
+from app.models.upload_already_known import UploadAlreadyKnown  # noqa: F401
+from app.models.whatsapp_alert import (  # noqa: F401
+    StoreVisitAlert, VendorAlertBaseline, VendorAlertSetting, VendorLeadAlert, VendorWhatsAppNumber, WhatsAppChangeLog,
+    WhatsAppContact, WhatsAppMessage, WhatsAppOwnerSetting, WhatsAppRecipient, WhatsAppTemplate, WhatsAppWebhookEvent,
+)
 

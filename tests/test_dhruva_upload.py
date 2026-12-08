@@ -115,9 +115,11 @@ class UploadTests(DhruvaTestBase, unittest.TestCase):
         self.assertEqual(two.event_date, date(2027, 1, 22))                                 # the earliest
         self.assertIsNone(leads["No Date"].event_date)
         self.assertEqual(sorted(a.action for a in acts), ["created"] * 6)
-        # The same file again: every valid row is a duplicate of a saved lead
+        # The same file again: the 6 saved leads are already present (the two without a phone by name and
+        # first event date); the 2 rows repeating an earlier row of the file stay duplicates
         again = self.preview().json()["counts"]
-        self.assertEqual((again["valid"], again["duplicates_by_reason"]["existing"]), (0, 8))
+        self.assertEqual((again["valid"], again["already_with_koc"], again["duplicates"],
+                          again["duplicates_by_reason"]), (0, 6, 2, {"in_file": 2, "existing": 0}))
 
     def test_headers_must_be_the_templates(self):
         other = sample_workbook([["A", "9845012345"]], headers=["Customer", "Mobile"])
@@ -173,7 +175,8 @@ class AddAndEditTests(DhruvaTestBase, unittest.TestCase):
                          (["9845012301", "9845012311"], ["+919845012301", "+919845012311"]))
         self.assertEqual(self.add(name="Second number", phones="9845012311").status_code, 409)   # any number
         self.assertEqual(self.add(name="Again", phones=["919845012301"]).status_code, 409)          # same phone
-        self.assertEqual(self.add(name="Again", phones=["9845012301"], allow_duplicate=True).status_code, 201)
+        again = self.add(name="Again", phones=["9845012301"], allow_duplicate=True)            # changes nothing now
+        self.assertEqual((again.status_code, again.json()["detail"]["code"]), (409, "already_with_koc"))
         self.assertEqual(self.add(name="KOC field", update_status="converted").status_code, 403)  # Dhruva: lead fields
         self.assertEqual(self.add("admin", name="By admin", update_status="Converted",
                                   needs_intervention=True).json()["update_status"], "converted")

@@ -20,6 +20,7 @@ class UpdateStatus(str, Enum):
     PURCHASED_ELSEWHERE = "purchased_elsewhere"
     PURCHASED_WITH_US = "purchased_with_us"
     WILL_CALL_BACK = "will_call_back"
+    DID_NOT_PICK_CALL = "did_not_pick_call"   # open: a follow-up is still expected
     INTERESTED = "interested"
     NOT_INTERESTED = "not_interested"
 
@@ -32,6 +33,7 @@ STATUS_LABELS = {
     UpdateStatus.PURCHASED_ELSEWHERE.value: "Already purchased somewhere else",
     UpdateStatus.PURCHASED_WITH_US.value: "Already purchased with us",
     UpdateStatus.WILL_CALL_BACK.value: "Will call back",
+    UpdateStatus.DID_NOT_PICK_CALL.value: "Did not pick call",
     UpdateStatus.INTERESTED.value: "Interested",
     UpdateStatus.NOT_INTERESTED.value: "Not interested",
 }
@@ -42,6 +44,19 @@ CLOSED_STATUSES = frozenset({
     UpdateStatus.CONVERTED.value, UpdateStatus.NOT_CONVERTED.value, UpdateStatus.PURCHASED_ELSEWHERE.value,
     UpdateStatus.PURCHASED_WITH_US.value, UpdateStatus.NOT_INTERESTED.value,
 })
+
+# Other spellings uploads accept for an Update (besides each code and label), normalised like
+# crm_leads.fields.norm_header (lower case, letters and digits only)
+UPDATE_ALIASES = {
+    "didntpickupcall": UpdateStatus.DID_NOT_PICK_CALL.value,
+    "didntpickcall": UpdateStatus.DID_NOT_PICK_CALL.value,
+    "didnotpickupcall": UpdateStatus.DID_NOT_PICK_CALL.value,
+    "didnotpick": UpdateStatus.DID_NOT_PICK_CALL.value,
+    "didntpick": UpdateStatus.DID_NOT_PICK_CALL.value,
+    "notreachable": UpdateStatus.DID_NOT_PICK_CALL.value,
+    "nonreachable": UpdateStatus.DID_NOT_PICK_CALL.value,
+    "switchedoff": UpdateStatus.DID_NOT_PICK_CALL.value,
+}
 
 
 class LeadSource(str, Enum):

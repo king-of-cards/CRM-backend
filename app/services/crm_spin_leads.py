@@ -18,7 +18,8 @@ and every one of them is listed (the budget / quantity rule is only shown).
 """
 import json
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from functools import lru_cache
 from typing import Any
 
@@ -114,9 +115,15 @@ def _key_set(keys) -> frozenset[str]:
 
 
 def _matches(lead: CrmSpinLead, search: str, branch: str | None, flt: dict) -> bool:
-    if search:
-        texts = [_text(getattr(lead, c)) for c in _SEARCH_COLUMNS] + [_text(v) for v in _details(lead).values()]
-        if not any(_like(search, t) for t in texts):
+    if search:                                # as spin_leads._search_condition
+        from app.services.lead_filters import phone_matches
+
+        skip = "otherWeddingServices" if flt.get("search_skip_services") else None   # vendors: own services only
+        texts = [_text(getattr(lead, c, None)) for c in _SEARCH_COLUMNS] + [
+            _text(v) for k, v in _details(lead).items() if k != skip]
+        if not (any(_like(search, t) for t in texts) or phone_matches(getattr(lead, "phone", None), search)
+                or str(getattr(lead, "branch_id", None)) in (flt.get("search_branch_ids") or ())
+                or lead.lead_key in (flt.get("search_service_keys") or ())):
             return False
     if branch not in (None, "") and str(lead.branch_id) != str(branch):
         return False
@@ -174,13 +181,24 @@ def _sort_value(lead: CrmSpinLead, sort: str) -> Any:
         return (0, lead.id or 0)
     else:
         value = getattr(lead, sort, None)
+    return comparable(value)
+
+
+def comparable(value: Any) -> Any:
+    """A sort value as a comparable tuple, or None (always listed last, like NULLS LAST): numbers,
+    then dates and times (UTC), then text (any case). Used for CRM leads and for the workflow rows'
+    sort values, so spin_leads.merged_page can sort both together."""
     if value is None or value == "":
         return None
     if isinstance(value, bool):
         return (0, int(value))
-    if isinstance(value, (int, float)):
-        return (0, value)
-    if isinstance(value, (datetime, date)):
+    if isinstance(value, (int, float, Decimal)):
+        return (0, float(value))
+    if isinstance(value, datetime):
+        if value.tzinfo:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return (1, value.isoformat())
+    if isinstance(value, date):
         return (1, value.isoformat())
     return (2, _text(value).casefold())
 

@@ -3,7 +3,9 @@ from fastapi import APIRouter, Depends
 from app.api.deps import block_viewer_writes
 
 from app.api.v1.endpoints import (
+    already_with_koc,
     analytics,
+    assignment_rules,
     auth,
     branches,
     crm_leads,
@@ -49,3 +51,5 @@ api_router.include_router(dhruva.router)
 api_router.include_router(koc_to_dhruva.router)  # KOC -> Dhruva
 api_router.include_router(whatsapp_alerts.router)  # WhatsApp alerts (KwikEngage)
 api_router.include_router(whatsapp_webhook.router)  # KwikEngage delivery reports
+api_router.include_router(already_with_koc.router)  # leads refused: already with KOC
+api_router.include_router(assignment_rules.router)  # spin partner rules and service conditions

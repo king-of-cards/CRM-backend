@@ -1,6 +1,5 @@
 """Database access for Vendor to KOC leads and vendors."""
 import math
-import re
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 
@@ -12,13 +11,13 @@ from sqlmodel import Session, col, select
 from app.models.user import User
 from app.models.vendor import Vendor
 from app.models.vendor_to_koc import (
-    CLOSED_STATUSES, AdminLeadRead, LeadSource, UpdateStatus, VendorLeadRead, VendorRead, VendorToKocLead,
+    CLOSED_STATUSES, AdminLeadRead, LeadSource, VendorLeadRead, VendorRead, VendorToKocLead,
 )
 from app.models.vendor_user import VendorUser
+from app.services import access, lead_filters
 from app.services.vendor_lead_import import CleanLead, signature
 
 LIKE_ESCAPE = "/"
-PHONE_LIKE_RE = re.compile(r"^[\d\s+\-()]*\d[\d\s+\-()]*$")   # digits with phone punctuation only
 PHONE_LOOKUP_CHUNK = 1000
 
 
@@ -162,8 +161,8 @@ def _conditions(f: LeadFilters) -> list:
         matches = [col(lead.name).ilike(pattern, escape=LIKE_ESCAPE),
                    col(lead.city).ilike(pattern, escape=LIKE_ESCAPE),
                    col(lead.phone).like(pattern, escape=LIKE_ESCAPE)]
-        digits = re.sub(r"\D", "", term)
-        if PHONE_LIKE_RE.match(term) and digits != term:   # "98450 12345" matches the phone too
+        digits = lead_filters.phone_term(term)   # "+91 98450 12345", "98450-12345" match the phone too
+        if digits:
             matches.append(col(lead.phone).like(f"%{digits}%"))
         conds.append(or_(*matches))
     if f.statuses:
@@ -213,7 +212,10 @@ def _conditions(f: LeadFilters) -> list:
     return conds
 
 
-def _order_by(sort: str, order: str) -> list:
+def _order_by(sort: str, order: str, search: str | None = None) -> list:
+    if search and search.strip():                 # relevance while searching (lead_filters.search_order)
+        return lead_filters.search_order(search.strip(), VendorToKocLead.name, VendorToKocLead.created_at,
+                                         VendorToKocLead.id)
     desc = order == "desc"
     column = SORT_COLUMNS[sort]
     if sort == "is_hot":
@@ -267,12 +269,12 @@ def lead_stats(db: Session, f: LeadFilters, admin: bool, today: date) -> dict:
            "by_source": {s.value: by_source.get(s.value, 0) for s in LeadSource}}
     from app.services import kpis
 
-    by_status = dict(db.exec(select(lead.update_status, func.count()).where(*conds).group_by(lead.update_status)).all())
-    out["kpis"] = kpis.compute(db.exec(select(lead).where(*conds)).all())
+    leads = db.exec(select(lead).where(*conds)).all()
+    out["kpis"] = kpis.compute(leads)
     due = db.exec(select(func.count()).select_from(lead).where(
         *conds, col(lead.follow_up_date) <= today,
         or_(col(lead.update_status).is_(None), col(lead.update_status).not_in(sorted(CLOSED_STATUSES))))).one()
-    out["by_status"] = {"pending": by_status.get(None, 0), **{s.value: by_status.get(s.value, 0) for s in UpdateStatus}}
+    out["by_status"] = kpis.status_counts(l.update_status for l in leads)    # every Update value; adds up to total
     out["follow_ups_due"] = due
     if not admin:
         return out
@@ -300,7 +302,7 @@ def export_rows(db: Session, f: LeadFilters, sort: str, order: str, admin: bool)
         .join(Vendor, col(Vendor.id) == lead.vendor_id)
         .outerjoin(updater, col(updater.id) == lead.status_updated_by)
     )
-    return list(db.exec(stmt.where(*_conditions(f)).order_by(*_order_by(sort, order))).all())
+    return list(db.exec(stmt.where(*_conditions(f)).order_by(*_order_by(sort, order, f.search))).all())
 
 
 def set_hot(db: Session, lead: VendorToKocLead, actor_user_id: int, hot: bool) -> None:
@@ -319,7 +321,7 @@ def list_leads(db: Session, f: LeadFilters, sort: str, order: str,
     rows = db.exec(
         _with_names()                                                 # one query, no N+1
         .where(*conds)
-        .order_by(*_order_by(sort, order))
+        .order_by(*_order_by(sort, order, f.search))
         .offset(offset)
         .limit(page_size)
     ).all()
@@ -422,6 +424,7 @@ def unlink_user(db: Session, user_id: int, vendor_id: int) -> bool:
         return False
     db.delete(link)
     db.commit()
+    access.forget_links()
     return True
 
 
@@ -433,3 +436,4 @@ def link_user(db: Session, user_id: int, vendor_id: int) -> None:
         link.vendor_id = vendor_id
         db.add(link)
     db.commit()
+    access.forget_links()

@@ -106,7 +106,7 @@ class VendorToKocAndDhruvaTests(KocTestBase):
 
     def test_vendor_to_koc_every_field_and_na(self):
         self.assertEqual(self.vtk_add(name="Asha", phone="9845040001", city="Pune").status_code, 201)
-        self.assertEqual(self.vtk_add(name="Asha", phone="9845040001", city="Mumbai").status_code, 201)  # other city
+        self.assertEqual(self.vtk_add(name="Asha", phone="9845040001", city="Mumbai").status_code, 409)  # any city
         self.assertEqual(self.vtk_add(name=" asha ", phone="+91 98450 40001", city="PUNE").status_code, 409)
         self.assertEqual(self.vtk_add(name="N/A", phone="9845040002", city="-").status_code, 201)
         with Session(self.engine) as s:

@@ -33,8 +33,11 @@ UPDATE_MAP = {
     "already booked someone else": "purchased_elsewhere",
     "not interested": "not_interested",
     "will get back": "will_call_back",
-    "didnt pickup call": "will_call_back",
-    "non reachable": "will_call_back",
+    # Until 2026-12-04 these two became will_call_back; leads already moved keep that value
+    "didnt pickup call": "did_not_pick_call",
+    "non reachable": "did_not_pick_call",
+    "not reachable": "did_not_pick_call",
+    "switched off": "did_not_pick_call",
     "catalogue to be shared": "interested",
     "catalogue shared": "interested",
 }

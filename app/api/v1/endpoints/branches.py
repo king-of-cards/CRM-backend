@@ -4,6 +4,11 @@ GET   /branches          all branches with their vendor and number of spin leads
 POST  /branches          add a branch (give the spin wheel's branch id, or leave it empty)
 PATCH /branches/{id}     change a branch (name, code, city, vendor, active…)
 POST  /branches/import   add new stores from the workflow database's spin_branch table
+
+A branch's vendor is the one in force now: its branch vendor rule (crm_branch_vendor_rules, dated; see
+app/services/assignment_rules.py), else the vendor picked here (crm_branches.vendor_id), else the area
+rules. Changing the vendor here ends the rule in force now and starts a new one from now (logged), so
+spin leads received before keep their vendor.
 """
 from datetime import datetime, timezone
 
@@ -15,6 +20,7 @@ from app.api.deps import AdminUser, DbSession, LeadViewer
 from app.core import response_cache
 from app.models.branch import Branch
 from app.models.vendor import Vendor
+from app.services import assignment_rules as rules_service
 from app.services import branches as branch_service
 
 router = APIRouter(prefix="/branches", tags=["branches"])
@@ -49,8 +55,20 @@ def _lead_counts() -> dict[str, int]:
     return response_cache.get(("branches", "lead_counts"), spin_branch_counts, fresh=300, stale=3600)
 
 
-def _out(b: Branch, vendors: dict[int, Vendor], counts: dict[str, int]) -> dict:
-    v = vendors.get(b.vendor_id) if b.vendor_id else None
+def _named(v: Vendor | None) -> dict | None:
+    return {"id": v.id, "name": v.name} if v else None
+
+
+def _out(b: Branch, vendors: dict[int, Vendor], counts: dict[str, int], ruled: dict | None = None) -> dict:
+    """ruled: assignment_rules.branch_rules_now() of this branch ({current, next}) or None."""
+    from app.services.assignment_rules import to_ist
+
+    current = (ruled or {}).get("current")
+    upcoming = (ruled or {}).get("next")
+    if current is not None:
+        v = vendors.get(current.vendor_id)
+    else:
+        v = vendors.get(b.vendor_id) if b.vendor_id else None
     auto = None if v else branch_service.auto_vendor([x for x in sorted(vendors.values(), key=lambda x: (x.priority, x.id)) if x.is_active], b)
     return {
         "id": b.id,
@@ -61,8 +79,13 @@ def _out(b: Branch, vendors: dict[int, Vendor], counts: dict[str, int]) -> dict:
         "address": b.address,
         "contact_number": b.contact_number,
         "manager_name": b.manager_name,
-        "vendor": {"id": v.id, "name": v.name} if v else None,       # picked for this branch
-        "auto_vendor": {"id": auto.id, "name": auto.name} if auto else None,  # from the area rules
+        "vendor": _named(v),                  # in force now: the branch vendor rule, else picked for this branch
+        "vendor_source": "rule" if current is not None else ("branch" if v else None),
+        "vendor_rule_id": current.id if current is not None else None,
+        "vendor_since": to_ist(current.active_from) if current is not None else None,   # null: from the beginning
+        "next_vendor_change": ({"rule_id": upcoming.id, "vendor": _named(vendors.get(upcoming.vendor_id)),
+                                "from": to_ist(upcoming.active_from)} if upcoming is not None else None),
+        "auto_vendor": _named(auto),          # from the area rules (no vendor in force)
         "is_active": b.is_active,
         "source": b.source,
         "spin_leads": counts.get(str(b.id), 0),
@@ -98,8 +121,9 @@ def list_branches(viewer: LeadViewer, db: DbSession):
     vendors = {v.id: v for v in db.exec(select(Vendor))}
     counts = _lead_counts()
     known = {str(b.id) for b in branches}
+    ruled = rules_service.branch_rules_now(db)
     return {
-        "branches": [_out(b, vendors, counts) for b in branches],
+        "branches": [_out(b, vendors, counts, ruled.get(b.id)) for b in branches],
         # Branch ids found on spin leads that aren't set up here yet
         "unknown_branch_ids": sorted((k for k in counts if k not in known), key=lambda k: (len(k), k)),
     }
@@ -124,13 +148,21 @@ def create_branch(body: BranchIn, _: AdminUser, db: DbSession):
 
 
 @router.patch("/{branch_id}")
-def update_branch(branch_id: int, body: BranchPatch, _: AdminUser, db: DbSession):
+def update_branch(branch_id: int, body: BranchPatch, user: AdminUser, db: DbSession):
+    """vendor_id (null = automatic, the area rules): from now on. The branch vendor rule in force now ends
+    now and a new one starts now (logged in GET /assignment-rules/log?kind=branch_vendor); leads received
+    before keep their vendor. 422: an inactive vendor."""
     branch = db.get(Branch, branch_id)
     if branch is None:
         raise HTTPException(404, "Branch not found")
     data = body.model_dump(exclude_unset=True)
     if "vendor_id" in data:
         _check_vendor(db, data["vendor_id"])
+        try:
+            rules_service.set_branch_vendor_now(db, user, branch, data["vendor_id"])
+        except rules_service.RuleError as exc:
+            db.rollback()
+            raise HTTPException(exc.status_code, exc.message) from None
     for field, value in data.items():
         setattr(branch, field, value.strip() if isinstance(value, str) else value)
     branch.updated_at = datetime.now(timezone.utc)
@@ -138,7 +170,9 @@ def update_branch(branch_id: int, body: BranchPatch, _: AdminUser, db: DbSession
     db.commit()
     db.refresh(branch)
     _changed()
-    return _out(branch, {v.id: v for v in db.exec(select(Vendor))}, _lead_counts())
+    rules_service._changed()                  # vendor sets
+    return _out(branch, {v.id: v for v in db.exec(select(Vendor))}, _lead_counts(),
+                rules_service.branch_rules_now(db).get(branch.id))
 
 
 @router.post("/import")

@@ -14,6 +14,7 @@ from app.models.hot_lead import CrmHotLead
 from app.models.user import User
 from app.models.vendor_to_koc import CLOSED_STATUSES, UpdateStatus
 from app.crud.user import display_name
+from app.services import lead_filters
 from app.services.dhruva_import import CleanLead, dates_text, phones_text
 
 DUPLICATE_REASONS = ("in_file", "existing")
@@ -33,8 +34,39 @@ def _norm_name(name: str | None) -> str:
 
 
 # ── Duplicates ─────────────────────────────────────────────────────────
+def no_phone_key(lead: CleanLead) -> tuple[str, Any]:
+    """A lead without a phone is matched by its name (any case / spacing) and first event date."""
+    return _norm_name(lead.name), lead.first_date
+
+
+def in_file_duplicates(leads: list[CleanLead]) -> list[dict | None]:
+    """Uploads and adds: one entry per lead: None, or {"reason": "in_file", "row_index"}: a lead repeating
+    an earlier lead of the same list (any of its phones, last 10 digits; without a phone: the same name
+    and first event date). Saved leads are not looked at here: a phone KOC already has is "already
+    present" (app/services/already_with_koc.py)."""
+    seen_tail: dict[str, int] = {}
+    seen_name: dict[tuple, int] = {}
+    out: list[dict | None] = []
+    for index, lead in enumerate(leads):
+        dup = None
+        if lead.tails:
+            earlier = next((seen_tail[t] for t in sorted(lead.tails) if t in seen_tail), None)
+            if earlier is not None:
+                dup = {"reason": "in_file", "row_index": earlier}
+            for t in lead.tails:
+                seen_tail.setdefault(t, index)
+        elif lead.name:
+            key = no_phone_key(lead)
+            if key in seen_name:
+                dup = {"reason": "in_file", "row_index": seen_name[key]}
+            seen_name.setdefault(key, index)
+        out.append(dup)
+    return out
+
+
 def check_duplicates(db: Session, leads: list[CleanLead], exclude_id: int | None = None) -> list[dict | None]:
-    """One entry per lead: None, or {"reason": "existing", "lead_id"} / {"reason": "in_file", "row_index"}.
+    """Edits (PATCH): one entry per lead: None, or {"reason": "existing", "lead_id"} / {"reason":
+    "in_file", "row_index"}. (Uploads and adds: in_file_duplicates and the already-present check.)
     A duplicate: any of its phone numbers (last 10 digits) is one of a saved lead's (archived too)
     or of an earlier lead of the list; a lead without a phone: the same name (any case / spacing)
     and first event date as one without a phone."""
@@ -319,8 +351,8 @@ def conditions(f: DhruvaFilters) -> list:
         parts = [_like(c, term) for c in (lead.name, lead.venue, lead.event_type, lead.whatsapp_status,
                                           lead.response, lead.message_sent, lead.follow_up_notes,
                                           lead.additional_comments)]
-        digits = re.sub(r"\D", "", term)
-        if len(digits) >= 3:                     # any of the lead's numbers (the last 10 digits)
+        digits = lead_filters.phone_term(term)  # phone-like text: any of the lead's numbers (10 digits)
+        if digits:
             parts.append(col(lead.id).in_(select(DhruvaPhone.lead_id).where(
                 col(DhruvaPhone.phone).like(f"%{digits[-10:]}%"))))
         conds.append(or_(*parts))
@@ -371,8 +403,11 @@ def conditions(f: DhruvaFilters) -> list:
     return conds
 
 
-def order_by(sort: str, order: str) -> list:
-    """Empty values last; event_date = the earliest event date."""
+def order_by(sort: str, order: str, search: str | None = None) -> list:
+    """Empty values last; event_date = the earliest event date. While searching: relevance
+    (lead_filters.search_order: name rank, then newest)."""
+    if search and search.strip():
+        return lead_filters.search_order(search.strip(), DhruvaLead.name, DhruvaLead.created_at, DhruvaLead.id)
     column = SORT_COLUMNS[sort]
     desc = order == "desc"
     return [case((column.is_(None), 1), else_=0), column.desc() if desc else column.asc(),
@@ -386,7 +421,7 @@ def count(db: Session, f: DhruvaFilters) -> int:
 def list_page(db: Session, f: DhruvaFilters, sort: str, order: str, page: int, page_size: int, admin: bool) -> dict:
     total = count(db, f)
     offset = (page - 1) * page_size
-    rows = db.exec(with_names().where(*conditions(f)).order_by(*order_by(sort, order)).offset(offset).limit(page_size)).all()
+    rows = db.exec(with_names().where(*conditions(f)).order_by(*order_by(sort, order, f.search)).offset(offset).limit(page_size)).all()
     ids = [row[0].id for row in rows]
     dates, numbers = dates_of(db, ids), phones_of(db, ids)
     items = [{"sl_no": offset + i + 1, **serialize(*row, admin=admin, expose_status_updater_id=True,
@@ -400,7 +435,7 @@ def list_page(db: Session, f: DhruvaFilters, sort: str, order: str, page: int, p
 
 
 def all_rows(db: Session, f: DhruvaFilters, sort: str, order: str) -> list[tuple]:
-    return list(db.exec(with_names().where(*conditions(f)).order_by(*order_by(sort, order))).all())
+    return list(db.exec(with_names().where(*conditions(f)).order_by(*order_by(sort, order, f.search))).all())
 
 
 def stats(db: Session, f: DhruvaFilters, today: date) -> dict:
@@ -410,9 +445,7 @@ def stats(db: Session, f: DhruvaFilters, today: date) -> dict:
     dates = dates_of(db, [r.id for r in rows])
     numbers = phones_of(db, [r.id for r in rows])
     soon = today + timedelta(days=30)
-    by_status = {"pending": 0, **{s.value: 0 for s in UpdateStatus}}
-    for r in rows:
-        by_status[r.update_status or "pending"] = by_status.get(r.update_status or "pending", 0) + 1
+    by_status = kpis.status_counts(r.update_status for r in rows)    # every Update value; adds up to total
     return {
         "total": len(rows),
         "kpis": kpis.compute(rows, payout=False),             # Dhruva: no payout yet

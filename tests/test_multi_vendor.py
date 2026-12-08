@@ -79,7 +79,7 @@ class CopiesTests(MultiVendorBase):
         self.assertEqual(self.get("/leads/spin/403/crm", "phodeo")["update_status"], "will_call_back")
 
     def test_best_status_order(self):
-        order = ["converted", "purchased_with_us", "interested", "will_call_back", "not_converted",
+        order = ["converted", "purchased_with_us", "interested", "will_call_back", "did_not_pick_call", "not_converted",
                  "purchased_elsewhere", "not_interested"]
         for i, better in enumerate(order):
             for worse in order[i + 1:] + [None]:
@@ -255,7 +255,7 @@ class MigrationTests(MultiVendorBase):
             ("Testing", "9999999990", "Will get back", None),                      # skipped
             ("C", "9000000001", "", None),                                         # unmatched
         ]))
-        self.assertEqual(migration.map_update("Didn't pickup call"), ("will_call_back", True))
+        self.assertEqual(migration.map_update("Didn't pickup call"), ("did_not_pick_call", True))
         self.assertEqual(migration.map_update("  catalogue TO be shared "), ("interested", True))
         self.assertEqual(migration.map_update(None), (None, True))
         self.assertEqual(migration.map_update("Call in Jan"), (None, False))

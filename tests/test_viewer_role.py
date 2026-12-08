@@ -56,6 +56,12 @@ class ViewerTestBase(DhruvaTestBase, unittest.TestCase):
             s.commit()
             s.refresh(self.users["viewer"])
         # Seed through the API as the existing tests do (get_current_user override)
+        # The Dhruva lead first: it shares its phone with the leads below (added later, it would be
+        # refused as already with KOC)
+        dhruva = self.add(who="dhruva", name="Dhruva Lead", venue="Hall", event_dates=["2026-12-04"], phones=["9845010003"],
+                          event_type="wedding")
+        self.assertEqual(dhruva.status_code, 201, dhruva.text)
+        self.dhruva_id = dhruva.json()["id"]
         self.keys = {"spin": self.import_spin({"assigned_to": "Phodeo · auto", **SAMPLE["spin"]})["lead_key"]}
         for source in ("whatsapp", "wedding", "wedding_planner"):
             added = ApiTestBase.add(self, source, SAMPLE[source])        # DhruvaTestBase.add is the Dhruva one
@@ -65,10 +71,6 @@ class ViewerTestBase(DhruvaTestBase, unittest.TestCase):
                                       {"update_status": "interested", "quoted_amount": 15000}).status_code, 200)
         with self.logged_in("admin"):
             self.assertEqual(self.client.post(f"{API}/leads/wedding/{self.keys['wedding']}/hot").status_code, 200)
-        dhruva = self.add(who="dhruva", name="Dhruva Lead", venue="Hall", event_dates=["2026-12-04"], phones=["9845010003"],
-                          event_type="wedding")
-        self.assertEqual(dhruva.status_code, 201, dhruva.text)
-        self.dhruva_id = dhruva.json()["id"]
         now = utc(2026, 11, 15, 5, 0)
         with Session(self.engine) as s:
             vtk = VendorToKocLead(vendor_id=self.vendor_ids["phodeo"], phone="9845010003", name="KOC Lead",

@@ -252,7 +252,8 @@ class SheetListFiltersTest(ApiTestBase, unittest.TestCase):
                          {"countries": [], "origins": [{"value": o, "count": 0} for o in ("sheet", "added", "imported")],
                           "updates": [{"value": i, "count": 0} for i in
                                       ("pending", "converted", "not_converted", "purchased_elsewhere",
-                                       "purchased_with_us", "will_call_back", "interested", "not_interested")],
+                                       "purchased_with_us", "will_call_back", "did_not_pick_call", "interested",
+                                       "not_interested")],
                           "vendors": []})
         wd = options("/wedding-leads")
         self.assertEqual(as_map(wd["cities"]), {"Hyderabad": 1, "Bangalore": 1, "Mysore": 1})    # cleaned
@@ -410,7 +411,7 @@ class SpinListFiltersTest(ApiTestBase, unittest.TestCase):
         self.assertEqual(everything, {"total": 4, "pending": 3, "interested": 0, "not_interested": 0, "quoted_count": 1,
                                       "quoted_total": 30000, "converted": 1, "converted_pct": 25.0,
                                       "conversion_count": 1, "conversion_total": 25000,
-                                      "payout_count": 0, "payout_total": 0})
+                                      "payout_count": 0, "payout_total": 0, "will_call_back": 0, "did_not_pick_call": 0, "purchased_elsewhere": 0, "purchased_with_us": 0, "not_converted": 0})
         with self.logged_in("admin"):
             bad = self.client.get(f"{API}/spin-leads/stats", params={"update_status": "maybe"})
         self.assertEqual(bad.status_code, 400)

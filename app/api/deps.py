@@ -213,7 +213,8 @@ def common_filter_params(allowed_origins: tuple[str, ...], source_label: str):
         vendor_id: list[int] | None = Query(None, description="Assigned to (repeatable); admins only"),
         unassigned: bool = Query(False, description="No vendor; admins only"),
         update_status: list[str] | None = Query(None, description="Repeatable: converted, not_converted, "
-                                                "purchased_elsewhere, purchased_with_us, will_call_back, interested, "
+                                                "purchased_elsewhere, purchased_with_us, will_call_back, did_not_pick_call, "
+                                                "interested, "
                                                 "not_interested, pending"),
         quote: str | None = Query(None, description="Quoted amount: has, none, gt:<amount> or lt:<amount>"),
         conversion: str | None = Query(None, description="Conversion amount: has, none, gt:<amount> or lt:<amount>"),

@@ -22,7 +22,7 @@ from app.core import response_cache
 from app.models.lead_meta import LeadMeta
 from app.models.lead_origin import CRM_KEY_PREFIX
 from app.models.vendor import Vendor
-from app.services import access, hot_leads, lead_crm, notifications, lead_activity
+from app.services import access, hot_leads, lead_crm, notifications, lead_activity, vendor_alerts
 from app.crud.user import user_names
 from app.services.crm_leads import service as crm_leads
 
@@ -41,9 +41,10 @@ class LeadCrmUpdate(BaseModel):
     # Admins: "unassigned" = stays unassigned (no automatic rule ever assigns it); "automatic" = the
     # automatic rules again. Not together with vendor_id.
     assigned_to: Literal["unassigned", "automatic"] | None = None
-    # The same 7 values as Vendor -> KOC; null = Pending
+    # The same 8 values as Vendor -> KOC; null = Pending
     update_status: Literal["converted", "not_converted", "purchased_elsewhere", "purchased_with_us",
-                           "will_call_back", "interested", "not_interested"] | None = None
+                           "will_call_back", "did_not_pick_call", "interested",
+                           "not_interested"] | None = None
     quoted_date: date | None = None
     quoted_amount: int | None = Field(default=None, ge=0, le=MAX_AMOUNT)
     conversion_amount: int | None = Field(default=None, ge=0, le=MAX_AMOUNT)
@@ -69,7 +70,7 @@ class LeadCrmUpdate(BaseModel):
             if old:
                 raise ValueError(f"{' and '.join(old)} {'was' if len(old) == 1 else 'were'} replaced by "
                                  "update_status (converted, not_converted, purchased_elsewhere, purchased_with_us, "
-                                 "will_call_back, interested, not_interested or null)")
+                                 "will_call_back, did_not_pick_call, interested, not_interested or null)")
         return data
 
     @model_validator(mode="after")
@@ -141,6 +142,16 @@ def _forget() -> None:
     response_cache.clear("vendors")  # vendor numbers changed
     response_cache.clear("analytics")
     access.forget()                  # who may see the lead can have changed
+
+
+def _alert(db, user, source: str, lead_key: str, vendor_ids) -> None:
+    """WhatsApp alert to the vendors an admin just gave the lead to (an admin's own assignment always
+    alerts, once per lead and vendor: app/services/vendor_alerts.py). Never fails the request."""
+    if not vendor_ids:
+        return
+    how = dict(_entries(db, source, lead_key))
+    vendor_alerts.on_assigned(db, source, {str(lead_key): [(vid, how.get(vid, "manual")) for vid in vendor_ids]},
+                              manual=True, trigger="manual", actor_user_id=user.id)
 
 
 def _notify(db, viewer, source: str, lead_key: str, vendor_ids) -> None:
@@ -230,7 +241,9 @@ def save_lead_crm(source: Source, lead_key: str, body: LeadCrmUpdate, viewer: Le
         lead_activity.log_changes(db, source=source, lead_key=lead_key,
             changes={"assigned_to" if assigned_to is not None else "vendor_id": (old_label, new_label)},
             actor_user_id=viewer.user.id, actor_name=viewer.user.name, actor_role=viewer.user.role, action="assigned")
-        _notify(db, viewer, source, lead_key, {vid for vid, _ in _entries(db, source, lead_key)} - before_ids)
+        new_ids = {vid for vid, _ in _entries(db, source, lead_key)} - before_ids
+        _notify(db, viewer, source, lead_key, new_ids)
+        _alert(db, viewer.user, source, lead_key, new_ids)
     return _answer(db, viewer, source, lead_key)
 
 
@@ -260,7 +273,9 @@ def add_lead_vendor(source: Source, lead_key: str, vendor_id: int, viewer: Admin
     lead_activity.log_changes(db, source=source, lead_key=lead_key, changes={"vendors": (before, _labels(db, source, lead_key))},
                               actor_user_id=viewer.id, actor_name=viewer.name, actor_role=viewer.role,
                               action="assigned", vendor_id=vendor_id)
-    _notify(db, view, source, lead_key, {vid for vid, _ in _entries(db, source, lead_key)} - before_ids)
+    new_ids = {vid for vid, _ in _entries(db, source, lead_key)} - before_ids
+    _notify(db, view, source, lead_key, new_ids)
+    _alert(db, viewer, source, lead_key, new_ids)
     return _answer(db, view, source, lead_key)
 
 

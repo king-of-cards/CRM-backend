@@ -126,7 +126,7 @@ def list_wedding_plans(
     filters = build_filters(db, viewer, f)
     total = db.exec(select(func.count()).select_from(WeddingPlan).where(*filters)).one()
     rows = db.exec(
-        select(WeddingPlan).where(*filters).order_by(*ordering(sort, order))
+        select(WeddingPlan).where(*filters).order_by(*ordering(sort, order, f.common.search))
         .offset((page - 1) * page_size).limit(page_size)
     ).all()
     items = [lead_crm.for_viewer(i, viewer) for i in attach_crm(db, [_out(r) for r in rows])]   # vendors: own copy
@@ -183,7 +183,9 @@ def build_filters(db, viewer, f: PlanFilters) -> list:
     return filters
 
 
-def ordering(sort: str, order: str) -> list:
+def ordering(sort: str, order: str, search: str | None = None) -> list:
+    if search:                                    # relevance while searching (lead_filters.search_order)
+        return lead_filters.search_order(search, WeddingPlan.name, WeddingPlan.updated_in_sheet_at, WeddingPlan.id)
     column = SORTABLE[sort]
     return [column.is_(None), column.desc() if order == "desc" else column.asc(), WeddingPlan.id.desc()]
 
