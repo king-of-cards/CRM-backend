@@ -2219,9 +2219,40 @@ logins**:
   "follow_up_date": null,               // overall: the earliest
   "notes": "…", "updated_at": "…", "updated_by_name": "…",
   "is_hot": false,                      // hot on any copy
-  "suggested_vendor": {…}, "auto_assign": true
+  "suggested_vendor": {…},              // a hint, never an assignment (see below)
+  "unassigned_reason": null,            // spin only: why it has no vendor (see below)
+  "auto_assign": true
 }
 ```
+
+**"Assigned to"** = `vendors` (one chip per entry; `[]` = nobody); `vendor` / `vendor_source` are only
+the first entry. **`suggested_vendor`** is what the area rules alone would pick: a hint, never shown
+as an assignment and never used when `vendors` is empty. Spin: `null` when that vendor's service
+condition rejects the lead (so a gifts-only lead isn't "suggested" to a photography-only vendor).
+`GET /leads/{source}/{key}/crm` gives it only for a lead without vendors (the list gives it always).
+
+#### Why a spin lead has no vendor (`unassigned_reason`)
+
+**Spin only** (other sources don't have the key). `null` when the lead has vendors, when it is
+**Unassigned** (`auto_assign: false`), and for vendor logins. Otherwise (Automatic mode, `vendors: []`):
+
+```json
+"unassigned_reason": {"code": "service_not_taken", "vendor": {"id": 3, "name": "OHP"}}
+```
+
+| `code` | `vendor` | Meaning |
+|---|---|---|
+| `vendor_removed` | the removed vendor | An admin removed the vendor a rule gives it (`DELETE …/vendors/{id}`): the branch / area vendor (when its service condition takes the lead), else a partner. |
+| `vendor_paused` | the branch / area vendor | That vendor's service condition is empty: **Pause automatic Spin leads** in Lead rules → Services it takes ("Paused — takes no Spin leads automatically"). |
+| `service_not_taken` | the branch / area vendor | That vendor's service condition doesn't name any of the lead's Other wedding services. |
+| `vendor_inactive` | the branch vendor | The branch vendor (dated rule, else the Branches page vendor) is inactive and the area rules found nobody else. |
+| `no_branch_vendor` | `null` | No branch vendor and no area rule matches (in practice: no branch and no location, since the fallback vendor takes every lead with a location). |
+
+Checked in this order (the first that applies). The branch / area vendor is the one the rules pick
+([section 22](#22-spin-assignment-rules)): branch vendor rule for the received date, else the Branches page
+vendor, else (inactive or none) the area rules. An inactive branch vendor whose area-rule replacement
+rejects the lead's services gives `service_not_taken` with the replacement. Computed when read, like
+the assignment: the list and `GET /leads/spin/{key}/crm` agree.
 
 Best Update: converted > purchased with us > interested > will call back > not converted >
 purchased elsewhere > not interested > pending.
@@ -2562,6 +2593,11 @@ the Branches page vendors dates):
 Manual choices still win ([section 19](#who-has-a-lead)): manual vendors replace the automatic one but
 partners are still added; a vendor removed from a lead never comes back from a rule; Unassigned leads
 get nobody. Other sources (whatsapp, wedding, wedding planner) are unaffected.
+
+A spin lead these rules leave with **no vendor** says why in `crm.unassigned_reason` (`vendor_removed`,
+`vendor_paused`, `service_not_taken`, `vendor_inactive`, `no_branch_vendor`; see
+[section 19](#why-a-spin-lead-has-no-vendor-unassigned_reason)). Its `suggested_vendor` is `null` when
+the area rules' vendor's service condition rejects the lead.
 
 **Applies at once:** nothing is stored per lead; every change clears the caches, so the spin list,
 vendor visibility, `GET /leads/spin/{key}/crm`, stats and exports show it on the next request (other

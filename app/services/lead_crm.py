@@ -31,7 +31,10 @@ per vendor ("vendors"); for_viewer() turns it into the vendor's own copy for ven
     "vendor_source": "manual" | "sheet" | "branch" | "suggested" | "partner" | None,
     "vendors": [{"vendor", "vendor_source", "update_status", "quoted_amount", "quoted_date",
                  "conversion_amount", "payout_percent", "payout_amount", "follow_up_date", "notes", "updated_at", "updated_by_name", "is_hot"}],
-    "suggested_vendor": {...} | None,     # what the area rules say
+    "suggested_vendor": {...} | None,     # what the area rules say (spin: None when that vendor's
+                                          # service condition rejects the lead); a hint, NOT an assignment
+    "unassigned_reason": {"code", "vendor": {...} | None} | None,   # spin only: Automatic, no vendors: why
+                                          # (Book.unassigned_reason); None otherwise and for vendor logins
     "update_status", "quoted_date", "quoted_amount", "conversion_amount", "follow_up_date", "notes",
     "updated_at", "updated_by_name", "is_hot", "auto_assign"      # overall (see merge_copies)
   }
@@ -361,6 +364,15 @@ class Book:
         sheet = vendor_by_name(self.active, facts.sheet_vendor)
         if sheet:
             return sheet, "sheet"
+        branch = self._branch_vendor(facts)
+        if branch is not None and branch.is_active:
+            return branch, "branch"
+        suggested = suggest_vendor(self.active, facts.location, facts.pincode)
+        return (suggested, "suggested") if suggested else (None, None)
+
+    def _branch_vendor(self, facts: LeadFacts) -> Vendor | None:
+        """The lead's branch vendor, active or not: spin, the branch vendor rule containing its received
+        date (assignment_rules), else the branch's own vendor (branch_vendor_id)."""
         branch_vendor_id = facts.branch_vendor_id
         if self.rules is not None and facts.branch_id is not None:
             from app.services.assignment_rules import NO_RULE
@@ -368,11 +380,50 @@ class Book:
             ruled = self.rules.branch_vendor_id(facts.branch_id, facts.received)
             if ruled is not NO_RULE:
                 branch_vendor_id = ruled
-        branch = self.by_id.get(branch_vendor_id) if branch_vendor_id is not None else None
-        if branch is not None and branch.is_active:
-            return branch, "branch"
-        suggested = suggest_vendor(self.active, facts.location, facts.pincode)
-        return (suggested, "suggested") if suggested else (None, None)
+        return self.by_id.get(branch_vendor_id) if branch_vendor_id is not None else None
+
+    def unassigned_reason(self, facts: LeadFacts, vendors: list[tuple[Vendor, str]]) -> dict | None:
+        """Why a spin lead in Automatic mode has no vendor (crm.unassigned_reason), or None: it has
+        vendors, it is manual Unassigned, or the source has no assignment rules. In this order:
+          vendor_removed   an admin removed the vendor a rule gave it (the main vendor, when its condition
+                           takes the lead; else a partner)
+          vendor_paused    the branch / area vendor's service condition is [] ("Pause automatic Spin leads")
+          service_not_taken  the branch / area vendor's service condition doesn't name the lead's services
+          vendor_inactive  the branch vendor is inactive and the area rules found nobody
+          no_branch_vendor no branch vendor and no area rule (no location)"""
+        if vendors or self.source not in SERVICE_RULE_SOURCES or self.rules is None:
+            return None
+        key = str(facts.key)
+        base = self.copies.get(key, {}).get(0)
+        if base is not None and base.auto_assign is False:
+            return None
+        rows = self.assigned.get(key, [])
+        removed = {a.vendor_id for a in rows if a.state == "removed"}
+
+        def reason(code: str, vendor: Vendor | None = None) -> dict:
+            return {"code": code, "vendor": _vendor_out(vendor)}
+
+        vendor, _ = self.main_vendor(facts)
+        if vendor is not None and vendor.id in removed and self.allows(vendor, facts):
+            return reason("vendor_removed", vendor)
+        for partner in self.rules.partner_vendors(facts.services, facts.received, self.active, self.by_id):
+            if partner.id in removed:
+                return reason("vendor_removed", partner)
+        if vendor is not None:
+            if not self.allows(vendor, facts):
+                return reason("vendor_paused" if self.rules.paused(vendor) else "service_not_taken", vendor)
+            return None                           # would have a vendor (cannot happen: vendors is empty)
+        branch = self._branch_vendor(facts)
+        if branch is not None and not branch.is_active:
+            return reason("vendor_inactive", branch)
+        return reason("no_branch_vendor")
+
+    def allows(self, vendor: Vendor | None, facts: LeadFacts) -> bool:
+        """May `vendor` get this lead automatically? Spin: its service condition (assignment_rules);
+        other sources: always. The automatic vendor and the suggested vendor both pass through here."""
+        if vendor is None:
+            return False
+        return self.source not in SERVICE_RULE_SOURCES or self.rules is None or self.rules.allows(vendor, facts.services)
 
     def vendor_set(self, facts: LeadFacts) -> list[tuple[Vendor, str]]:
         """[(vendor, how)] for one lead (see the module docstring), in a stable order."""
@@ -392,8 +443,7 @@ class Book:
             vendor, how = self.main_vendor(facts)
             # Service condition: a spin lead whose services the automatic vendor doesn't take gets no
             # automatic vendor (no falling through to the next rule)
-            if vendor is not None and (self.source not in SERVICE_RULE_SOURCES or self.rules is None
-                                       or self.rules.allows(vendor, facts.services)):
+            if self.allows(vendor, facts):
                 out.append((vendor, how))
         if self.rules is not None:                        # partner rules (spin)
             for vendor in self.rules.partner_vendors(facts.services, facts.received, self.active, self.by_id):
@@ -425,6 +475,8 @@ class Book:
         merged["updated_by_name"] = (self.names.get(latest.updated_by) if latest is not None
                                      and latest.updated_by is not None else None)
         suggested = suggest_vendor(self.active, facts.location, facts.pincode) if self.source not in UNASSIGNED_SOURCES else None
+        if suggested is not None and not self.allows(suggested, facts):
+            suggested = None                      # spin: the area rules' vendor doesn't take these services
         hot = bool(self.hot.get(key))
         return {
             "lead_key": key,
@@ -432,6 +484,9 @@ class Book:
             "vendor_source": entries[0]["vendor_source"] if entries else None,
             "vendors": entries,
             "suggested_vendor": _vendor_out(suggested),
+            # spin only (the sources with service conditions); other sources don't have the key
+            **({"unassigned_reason": self.unassigned_reason(facts, vendors)}
+               if self.source in SERVICE_RULE_SOURCES else {}),
             **merged,
             "notes": base.notes if base else merged["notes"],
             "is_hot": hot,
@@ -600,6 +655,7 @@ def for_viewer(item: dict, viewer) -> dict:
         own = {"vendor": None, "vendor_source": None, **_copy_fields(None, None), "is_hot": False}
     item["crm"] = {"lead_key": crm["lead_key"], "vendor": own["vendor"], "vendor_source": own["vendor_source"],
                    "vendors": [own], "suggested_vendor": None,
+                   **({"unassigned_reason": None} if "unassigned_reason" in crm else {}),
                    **{k: own[k] for k in ("update_status", "quoted_date", "follow_up_date", "quoted_amount",
                                           "conversion_amount", "payout_percent", "payout_amount", "notes", "updated_at", "updated_by_name", "is_hot")},
                    "auto_assign": crm.get("auto_assign", True)}
@@ -654,7 +710,16 @@ def crm_for_key(session: Session, source: str, lead_key: str, entries: list[tupl
     """The full crm object of one lead whose vendors are known (access.vendor_entries)."""
     book = Book(session, source, [lead_key])
     vendors = [(book.by_id[vid], how) for vid, how in entries if vid in book.by_id]
-    return book.crm(LeadFacts(str(lead_key)), vendors)
+    facts = LeadFacts(str(lead_key))
+    if not vendors and source in SERVICE_RULE_SOURCES:
+        # No vendor: the lead's row (branch, services, location), so unassigned_reason (and the suggestion)
+        # are the same as in the list
+        from app.services import access
+
+        row = next((r for r in access._rows(session, source) if str(r[0]) == str(lead_key)), None)
+        if row is not None:
+            facts = facts_of(row)
+    return book.crm(facts, vendors)
 
 
 def facts_of(row: tuple) -> LeadFacts:

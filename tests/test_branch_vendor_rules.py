@@ -166,6 +166,24 @@ class AssignmentTests(BranchRuleBase):
         self.assertEqual(got["602"], [("OHP", "branch")])
         self.assertEqual(got["606"], [("Phodeo", "branch")])                     # Jayanagar: no rule at all
 
+    def test_a_vendor_the_condition_rejects_is_not_suggested_either(self):
+        """Like live lead 4574: the branch rule gives OHP, the lead only wants gifts. OHP is neither assigned
+        nor suggested; the gifts partner still gets it. A photography lead from the same branch: OHP both."""
+        self.seed_like_migration()
+        extra = ROWS + [row(611, GIFT, 10, "2026-12-05T06:00:00"),          # Mysore (rule: OHP), gifts only
+                        row(612, PV, 10, "2026-12-05T06:00:00")]            # Mysore, photography
+        with mock.patch.object(base, "WORKFLOW_ROWS", extra):
+            response_cache.clear()
+            got = self.assigned()
+            self.assertEqual(got["611"], [("Kraftyz", "partner")])
+            self.assertEqual(got["612"], [("OHP", "branch")])
+            items = self.spin_items()                                       # the list's crm objects
+            gifts, photos = items["611"]["crm"], items["612"]["crm"]
+            self.assertEqual(gifts["vendor"]["name"], "Kraftyz")
+            self.assertIsNone(gifts["suggested_vendor"])                    # was OHP (area rules alone)
+            self.assertEqual(photos["vendor"]["name"], "OHP")
+            self.assertEqual(photos["suggested_vendor"]["name"], "OHP")
+
     def test_manual_assignments_still_win(self):
         self.seed_like_migration()
         self.put("602", {"vendor_ids": [self.vendor_ids["phodeo"]]})
@@ -180,6 +198,113 @@ class AssignmentTests(BranchRuleBase):
             s.commit()
         rules_service._changed()
         self.assertEqual(self.assigned()["602"], [("Phodeo", "suggested")])      # Bangalore -> Phodeo
+
+
+# ── Why a lead has no vendor (crm.unassigned_reason) ────────────────────
+NO_PLACE = {**row(613, PV, None, "2026-12-05T06:00:00")}                 # no branch, no location
+REASON_ROWS = ROWS + [row(611, GIFT, 10, "2026-12-05T06:00:00"),          # Mysore (rule: OHP), gifts only
+                      row(612, PV, 10, "2026-12-05T06:00:00"),            # Mysore, photography
+                      NO_PLACE]
+
+
+class UnassignedReasonTests(BranchRuleBase):
+    def setUp(self):
+        super().setUp()
+        self.reason_rows = mock.patch.object(base, "WORKFLOW_ROWS", REASON_ROWS)
+        self.reason_rows.start()
+        response_cache.clear()
+        self.seed_like_migration()
+
+    def tearDown(self):
+        self.reason_rows.stop()
+        super().tearDown()
+
+    def reasons(self) -> dict[str, tuple | None]:
+        """{lead key: (code, vendor name or None) or None} from the spin list."""
+        out = {}
+        for key, item in self.spin_items().items():
+            r = item["crm"]["unassigned_reason"]
+            out[key] = (r["code"], (r["vendor"] or {}).get("name")) if r else None
+        return out
+
+    def single(self, key):
+        r = self.get(f"/leads/spin/{key}/crm")["unassigned_reason"]
+        return (r["code"], (r["vendor"] or {}).get("name")) if r else None
+
+    def delete_vendor(self, key, vendor):
+        with self.logged_in("admin"):
+            resp = self.client.delete(f"{base.API}/leads/spin/{key}/vendors/{self.vendor_ids[vendor]}")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        response_cache.clear()
+
+    def set_condition(self, vendor, keywords):
+        with Session(self.engine) as s:
+            admin = s.get(User, self.users["admin"].id)
+            rules_service.set_condition(s, admin, self.vendor_ids[vendor], keywords)
+        response_cache.clear()
+
+    def test_null_when_the_lead_has_vendors(self):
+        got = self.reasons()
+        for key in ("601", "602", "605", "606", "607", "608", "610", "611", "612"):
+            self.assertIsNone(got[key], key)
+
+    def test_service_not_taken(self):
+        got = self.reasons()
+        self.assertEqual(got["603"], ("service_not_taken", "OHP"))           # HSR -> OHP, Wedding Decor
+        self.assertEqual(got["604"], ("service_not_taken", "OHP"))           # HSR -> OHP, Not Interested
+        self.assertEqual(self.single("603"), ("service_not_taken", "OHP"))   # the lead's own endpoint: the same
+
+    def test_vendor_paused(self):
+        self.set_condition("ohp", [])                                       # "Pause automatic Spin leads"
+        got = self.reasons()
+        self.assertEqual(got["612"], ("vendor_paused", "OHP"))               # photography, but OHP is paused
+        self.assertEqual(got["603"], ("vendor_paused", "OHP"))
+        self.assertIsNone(got["611"])                                       # the gifts partner still gets it
+        self.assertEqual(self.single("612"), ("vendor_paused", "OHP"))
+
+    def test_vendor_inactive(self):
+        with Session(self.engine) as s:                                     # OHP: Mysore's rule and the fallback
+            ohp = s.get(base.Vendor, self.vendor_ids["ohp"])
+            ohp.is_active = False
+            s.add(ohp)
+            s.commit()
+        rules_service._changed()
+        got = self.reasons()
+        self.assertEqual(got["612"], ("vendor_inactive", "OHP"))             # no area rule for Mysore either
+        self.assertEqual(self.single("612"), ("vendor_inactive", "OHP"))
+
+    def test_no_branch_vendor(self):
+        self.assertEqual(self.reasons()["613"], ("no_branch_vendor", None))
+        self.assertEqual(self.single("613"), ("no_branch_vendor", None))
+
+    def test_vendor_removed(self):
+        self.delete_vendor("612", "ohp")                                    # the branch vendor
+        self.delete_vendor("611", "kraftyz")                                # the only vendor: the gifts partner
+        self.delete_vendor("607", "kraftyz")                                # both: the main vendor is named
+        self.delete_vendor("607", "phodeo")
+        got = self.reasons()
+        self.assertEqual(got["612"], ("vendor_removed", "OHP"))
+        self.assertEqual(got["611"], ("vendor_removed", "Kraftyz"))
+        self.assertEqual(got["607"], ("vendor_removed", "Phodeo"))
+        self.assertEqual(self.single("611"), ("vendor_removed", "Kraftyz"))
+
+    def test_null_for_manual_unassigned_and_vendor_logins(self):
+        self.put("603", {"assigned_to": "unassigned"})
+        self.assertIsNone(self.reasons()["603"])
+        self.assertIsNone(self.single("603"))
+        ohp_items = self.spin_items("ohp")                                  # a vendor login: never present
+        self.assertTrue(ohp_items)
+        for item in ohp_items.values():
+            self.assertIsNone(item["crm"]["unassigned_reason"])
+
+    def test_spin_only(self):
+        from app.services import lead_crm
+
+        with Session(self.engine) as s:
+            for source in ("whatsapp", "wedding", "wedding_planner", "koc_to_dhruva"):
+                book = lead_crm.Book(s, source, ["x"])
+                self.assertIsNone(book.unassigned_reason(lead_crm.LeadFacts("x"), []), source)
+                self.assertNotIn("unassigned_reason", book.crm(lead_crm.LeadFacts("x", "Bangalore")), source)
 
 
 # ── Admin API ──────────────────────────────────────────────────────────

@@ -140,6 +140,15 @@ class Rules:
             return True
         return terms_allow(self.conditions[vendor.id], services)
 
+    def paused(self, vendor: Vendor) -> bool:
+        """Its service condition is [] ("Pause automatic Spin leads" in Lead rules): no spin lead
+        automatically. No condition, or one with keywords: not paused."""
+        from app.services import lead_crm
+
+        if self.conditions is None:
+            return lead_crm.vendor_services(vendor.name) == []
+        return vendor.id in self.conditions and not [k for k in self.conditions[vendor.id] if str(k or "").strip()]
+
 
 def terms_allow(terms: Iterable[str], services: str | None) -> bool:
     """One of the lead's services contains one of the terms as whole words (any case)."""
