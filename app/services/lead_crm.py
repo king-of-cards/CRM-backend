@@ -259,6 +259,27 @@ class LeadFacts:
     received: datetime | None = None            # naive UTC: workflow created_at, or the upload's Created
     services: str | None = None                 # spin: the otherWeddingServices value ("A, B")
     branch_id: int | str | None = None          # spin: the lead's branch (the branch vendor rules)
+    main_service: str | None = None             # spin: the main service (details "service", e.g. "Return Gifts")
+
+    @property
+    def rule_services(self) -> str | None:
+        """What the partner rules and service conditions match: the main service and the Other wedding
+        services together ("Main, A, B")."""
+        return rule_services(self.main_service, self.services)
+
+
+def rule_services(main: Any, other: Any) -> str | None:
+    """A spin lead's main service and its Other wedding services as one value ("Main, A, B"): the main
+    service first, left out when empty or already one of the others."""
+    from app.api.v1.endpoints.spin_leads import split_services
+
+    main_text = str(main).strip() if main is not None else ""
+    other_text = None if other is None else str(other)
+    if not main_text:
+        return other_text
+    if main_text.casefold() in {s.casefold() for s in split_services(other_text)}:
+        return other_text
+    return f"{main_text}, {other_text}" if other_text and other_text.strip() else main_text
 
 
 # ── Service rule: which spin leads a vendor may get automatically ──────
@@ -406,7 +427,7 @@ class Book:
         vendor, _ = self.main_vendor(facts)
         if vendor is not None and vendor.id in removed and self.allows(vendor, facts):
             return reason("vendor_removed", vendor)
-        for partner in self.rules.partner_vendors(facts.services, facts.received, self.active, self.by_id):
+        for partner in self.rules.partner_vendors(facts.rule_services, facts.received, self.active, self.by_id):
             if partner.id in removed:
                 return reason("vendor_removed", partner)
         if vendor is not None:
@@ -423,7 +444,7 @@ class Book:
         other sources: always. The automatic vendor and the suggested vendor both pass through here."""
         if vendor is None:
             return False
-        return self.source not in SERVICE_RULE_SOURCES or self.rules is None or self.rules.allows(vendor, facts.services)
+        return self.source not in SERVICE_RULE_SOURCES or self.rules is None or self.rules.allows(vendor, facts.rule_services)
 
     def vendor_set(self, facts: LeadFacts) -> list[tuple[Vendor, str]]:
         """[(vendor, how)] for one lead (see the module docstring), in a stable order."""
@@ -446,7 +467,7 @@ class Book:
             if self.allows(vendor, facts):
                 out.append((vendor, how))
         if self.rules is not None:                        # partner rules (spin)
-            for vendor in self.rules.partner_vendors(facts.services, facts.received, self.active, self.by_id):
+            for vendor in self.rules.partner_vendors(facts.rule_services, facts.received, self.active, self.by_id):
                 if all(v.id != vendor.id for v, _ in out):
                     out.append((vendor, "partner"))
         return [(v, how) for v, how in out if v.id not in removed]
@@ -678,6 +699,7 @@ def attach(
     received: Callable[[dict], Any] | None = None,
     services: Callable[[dict], str | None] | None = None,
     branch_id: Callable[[dict], Any] | None = None,
+    main_service: Callable[[dict], Any] | None = None,
 ) -> list[dict]:
     """Return copies of `items`, each with its full "crm" object (the overall view and one entry per
     vendor; see for_viewer). One query per table for the whole page."""
@@ -694,7 +716,8 @@ def attach(
                               bool(gift(item)) if gift is not None else False,
                               _naive_utc(received(item)) if received is not None else None,
                               services(item) if services is not None else None,
-                              branch_id(item) if branch_id is not None else None)
+                              branch_id(item) if branch_id is not None else None,
+                              main_service(item) if main_service is not None else None)
             crm = book.crm(facts)
             marked = next(iter(book.hot.get(str(k), {}).values()), None)
             copy["follow_up_date"] = crm["follow_up_date"]
@@ -724,10 +747,11 @@ def crm_for_key(session: Session, source: str, lead_key: str, entries: list[tupl
 
 def facts_of(row: tuple) -> LeadFacts:
     """rows: (lead_key, location, pincode, sheet_vendor[, branch_vendor_id[, is_gift[, received[, services
-    [, branch_id]]]]])."""
+    [, branch_id[, main_service]]]]]])."""
     return LeadFacts(str(row[0]), row[1], row[2], row[3], row[4] if len(row) > 4 else None,
                      bool(row[5]) if len(row) > 5 else False, _naive_utc(row[6]) if len(row) > 6 else None,
-                     row[7] if len(row) > 7 else None, row[8] if len(row) > 8 else None)
+                     row[7] if len(row) > 7 else None, row[8] if len(row) > 8 else None,
+                     row[9] if len(row) > 9 else None)
 
 
 def vendor_sets(session: Session, source: str, rows: Iterable[tuple]) -> dict[str, list[tuple[Vendor, str]]]:

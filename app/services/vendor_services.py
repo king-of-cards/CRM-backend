@@ -9,8 +9,10 @@ A vendor's services (its Terms), matched as the assignment matches them:
     gifts setting), matched anywhere in the service, any case: "Wedding Gifts & Return Gifts".
 
 What a vendor login sees of a lead's value (visible): only the services that match its Terms, plus
-"Not Interested", which every vendor always sees. When none of the services match (assigned by hand,
-or a vendor with no condition and no partner rule), the whole value is shown.
+"Not Interested", which every vendor always sees. The lead's main service (details "service", e.g.
+"Gift Hampers") counts too: when it matches, it is shown first (unless it is already one of them).
+When none of the services match, main service included (assigned by hand, or a vendor with no
+condition and no partner rule), the whole value is shown. The main Service column is never changed.
 
 Where (spin only, vendor logins): the list and the lead panel (the list item's Other wedding services
 value), the export (the same items), the filter options (other_services: the services of what its own
@@ -101,26 +103,36 @@ def shows(view: View | None, service: str) -> bool:
     return view is None or _always(service) or belongs(view.own, service)
 
 
-def visible(view: View | None, value: Any) -> Any:
-    """An Other wedding services value ("A, B") as this vendor login sees it: only its own services and
-    Not Interested; none of its own (or nothing dropped): the value as it is."""
-    if view is None or value is None:
+def visible(view: View | None, value: Any, main: Any = None) -> Any:
+    """An Other wedding services value ("A, B") as this vendor login sees it: the main service when it is
+    one of its own (first, unless already listed), then its own services and Not Interested; none of its
+    own (or nothing changed): the value as it is."""
+    if view is None:
         return value
     from app.api.v1.endpoints.spin_leads import split_services
 
-    parts = split_services(value)
-    if not any(belongs(view.own, s) for s in parts):
+    parts = split_services(value) if value is not None else []
+    main_text = str(main).strip() if main is not None else ""
+    main_own = bool(main_text) and belongs(view.own, main_text)
+    if not main_own and not any(belongs(view.own, s) for s in parts):
         return value
     kept = [s for s in parts if shows(view, s)]
-    if len(kept) == len(parts):
+    if main_own and main_text.casefold() not in {s.casefold() for s in parts}:
+        kept.insert(0, main_text)
+    elif len(kept) == len(parts):
         return value
     return ", ".join(kept)
 
 
-def matches(view: View | None, value: Any, term: str) -> bool:
+def matches(view: View | None, value: Any, term: str, main: Any = None) -> bool:
     """What the vendor sees of the value contains `term` (any case): the Other services filter and the search."""
-    shown = visible(view, value)
+    shown = visible(view, value, main)
     return bool(shown) and term.casefold() in str(shown).casefold()
+
+
+def _row_values(row) -> tuple[Any, Any]:
+    """(Other wedding services, main service) of a vendors._spin_rows row."""
+    return (row[7] if len(row) > 7 else None), (row[9] if len(row) > 9 else None)
 
 
 def keys_matching(db: Session, keys: set[str] | None, view: View | None, term: str) -> set[str]:
@@ -130,7 +142,8 @@ def keys_matching(db: Session, keys: set[str] | None, view: View | None, term: s
     out = set()
     for row in _spin_rows(db):
         key = str(row[0])
-        if (keys is None or key in keys) and matches(view, row[7] if len(row) > 7 else None, term):
+        value, main = _row_values(row)
+        if (keys is None or key in keys) and matches(view, value, term, main):
             out.add(key)
     return out
 
@@ -143,6 +156,6 @@ def service_counts(db: Session, keys: set[str], view: View | None) -> dict[str, 
     counts: dict[str, int] = {}
     for row in _spin_rows(db):
         if str(row[0]) in keys:
-            for service in split_services(visible(view, row[7] if len(row) > 7 else None)):
+            for service in split_services(visible(view, *_row_values(row))):
                 counts[service] = counts.get(service, 0) + 1
     return counts

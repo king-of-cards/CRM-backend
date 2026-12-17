@@ -2158,11 +2158,11 @@ notes, hot star and activity entries. KOC → Dhruva is unchanged (one row, neve
 1. **Unassigned** (`auto_assign: false`): nobody, not even Kraftyz.
 2. **Main vendor(s):** the manual vendors if the lead has any (they replace the automatic one);
    otherwise the automatic one (sheet → branch → area rules). **Spin only, the service rule:** the
-   automatic vendor is kept only when the lead's Other wedding services name one of that vendor's
-   keywords (see below); otherwise the lead gets **no** automatic vendor (it does not fall through to
+   automatic vendor is kept only when the lead's services (its main service and its Other wedding
+   services, [section 22](#main-service)) name one of that vendor's keywords (see below); otherwise the lead gets **no** automatic vendor (it does not fall through to
    the next rule or to the fallback vendor).
-3. **Plus partner rules (spin):** every active vendor whose rule's keyword is in the lead's Other
-   wedding services and whose dates contain the lead's received date, e.g. Kraftyz for gift leads
+3. **Plus partner rules (spin):** every active vendor whose rule's keyword is in the lead's services
+   (main service or Other wedding services) and whose dates contain the lead's received date, e.g. Kraftyz for gift leads
    ([section 22](#22-spin-assignment-rules)). Added, never replacing.
 4. **Minus removed vendors:** a vendor an admin removed never comes back from a rule.
 
@@ -2172,7 +2172,7 @@ the lead (and its name).
 #### Spin service rule
 
 Which spin leads a vendor gets **automatically** (by branch or area rules), by the lead's
-`otherWeddingServices`. Since 2026-12-03 admins edit these **service conditions**
+`otherWeddingServices` and, since 2026-12-17, its main service (`service`, [section 22](#main-service)). Since 2026-12-03 admins edit these **service conditions**
 ([section 22](#22-spin-assignment-rules)); seeded with:
 
 | Vendor | Gets a spin lead automatically when Other wedding services names |
@@ -2244,7 +2244,7 @@ condition rejects the lead (so a gifts-only lead isn't "suggested" to a photogra
 |---|---|---|
 | `vendor_removed` | the removed vendor | An admin removed the vendor a rule gives it (`DELETE …/vendors/{id}`): the branch / area vendor (when its service condition takes the lead), else a partner. |
 | `vendor_paused` | the branch / area vendor | That vendor's service condition is empty: **Pause automatic Spin leads** in Lead rules → Services it takes ("Paused — takes no Spin leads automatically"). |
-| `service_not_taken` | the branch / area vendor | That vendor's service condition doesn't name any of the lead's Other wedding services. |
+| `service_not_taken` | the branch / area vendor | That vendor's service condition doesn't name any of the lead's services (main service or Other wedding services). |
 | `vendor_inactive` | the branch vendor | The branch vendor (dated rule, else the Branches page vendor) is inactive and the area rules found nobody else. |
 | `no_branch_vendor` | `null` | No branch vendor and no area rule matches (in practice: no branch and no location, since the fallback vendor takes every lead with a location). |
 
@@ -2569,8 +2569,8 @@ Admins edit three kinds of rules for **spin** leads in the CRM (the first two re
 settings `WEDDING_GIFTS_VENDOR_NAME` / `WEDDING_GIFTS_FROM` and `SPIN_VENDOR_SERVICES`; the third gives
 the Branches page vendors dates):
 
-- **Partner rules** (`crm_partner_rules`): a spin lead whose Other wedding services
-  (`otherWeddingServices`) contains the rule's **keyword** (any case, anywhere in the text) and whose
+- **Partner rules** (`crm_partner_rules`): a spin lead whose services (main service or Other wedding
+  services, [below](#main-service)) contain the rule's **keyword** (any case, anywhere in the text) and whose
   **received date** (workflow `created_at`, or the upload's Created) is in the rule's dates also goes
   to the rule's vendor, **next to** its main vendor (`vendor_source: "partner"`). `active_from` is
   included, `active_to` excluded, `active_to: null` = no end. A lead without a received date gets no
@@ -2598,6 +2598,27 @@ A spin lead these rules leave with **no vendor** says why in `crm.unassigned_rea
 `vendor_paused`, `service_not_taken`, `vendor_inactive`, `no_branch_vendor`; see
 [section 19](#why-a-spin-lead-has-no-vendor-unassigned_reason)). Its `suggested_vendor` is `null` when
 the area rules' vendor's service condition rejects the lead.
+
+### Main service
+
+Since 2026-12-17 partner rules and service conditions match a spin lead's **main service**
+(`additional_details.service`: `Wedding Cards`, `Invitations for Other Occasions`,
+`Photography & Videography`, `Return Gifts`, `Gift Hampers`, `Wedding Decor` …) **together with** its
+Other wedding services, with the same matching as before (partner keywords anywhere in the text,
+condition keywords as whole words). Workflow rows and leads uploaded in the CRM (the template's
+**Service** column) alike.
+
+- One value is matched: `"<main service>, <Other wedding services>"`; the main service is left out
+  when empty or already one of the Other wedding services.
+- `Wedding Gifts & Return Gifts` does not occur in `Return Gifts` or `Gift Hampers`, so a gift partner
+  rule catches gift main services only with keywords such as `Return Gifts` (which also matches
+  `Wedding Gifts & Return Gifts`) and `Gift Hampers`.
+- Assignment is computed when read, so this applies to older leads too (partner rules stay limited by
+  their dates). Example: a lead with main service `Photography & Videography` and Other wedding
+  services `Not Interested` now gets its branch vendor Phodeo.
+- Vendor logins see the main service in their Other wedding services when it is one of theirs
+  ([section 26](#26-vendor-logins-only-their-own-other-wedding-services)). The **Service** column itself
+  is unchanged for everyone.
 
 **Applies at once:** nothing is stored per lead; every change clears the caches, so the spin list,
 vendor visibility, `GET /leads/spin/{key}/crm`, stats and exports show it on the next request (other
@@ -2952,10 +2973,14 @@ don't read spin leads (403), as before.
 
 - Only the services that match its own keywords. Services no keyword of its own matches (Wedding Decor,
   Makeup Artists, another vendor's) are left out.
+- The lead's **main service** (`additional_details.service`) is added **first** when it matches the
+  vendor's keywords (not twice when it is already listed): Lucksh on a lead with main service
+  `Gift Hampers` and Other wedding services `Wedding Invitations` sees `Gift Hampers`. The **Service**
+  column itself is never changed.
 - **Not Interested** is always kept, for every vendor.
-- When **none** of the lead's services match (a lead assigned by hand, or a vendor with no condition
-  and no partner rule, or a paused condition and no partner rule), the **whole value** is shown.
-  Not Interested alone doesn't count as a match.
+- When **none** of the lead's services match, main service included (a lead assigned by hand, or a
+  vendor with no condition and no partner rule, or a paused condition and no partner rule), the
+  **whole value** is shown. Not Interested alone doesn't count as a match.
 
 With Phodeo / OHP: photography, videography; RJ: also not interested; Lucksh: the gifts partner rule:
 

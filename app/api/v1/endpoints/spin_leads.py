@@ -61,6 +61,7 @@ REQUIRED_JSON_COLUMN = "additional_details"   # the JSON column REQUIRED_JSON_KE
 # Views of the spin_lead table (see the module docstring)
 SPIN = "spin"
 GIFT_KEY = "otherWeddingServices"           # also the list's "Other wedding services"
+MAIN_SERVICE_KEY = "service"                # the main service ("Wedding Cards", "Return Gifts"): rules match it too
 GIFT_PHRASE = "Wedding Gifts & Return Gifts"
 IST_OFFSET = timedelta(hours=5, minutes=30)
 
@@ -1141,9 +1142,14 @@ def list_page(viewer, db, f: SpinFilters, page: int, page_size: int, sort, order
     return {**data, "page": page, "page_size": page_size}
 
 
+def main_service_column(columns: list[dict]) -> str | None:
+    """The list's column holding the main service (additional_details.service), if any."""
+    return next((c["name"] for c in columns if _norm_name(c["name"]) == _norm_name(MAIN_SERVICE_KEY)), None)
+
+
 def vendor_services_view(db, viewer, data: dict, flow: str = SPIN) -> None:
-    """Vendor logins (spin): each item's Other wedding services, only the ones the vendor's rules match
-    (app/services/vendor_services.py). The list, the lead panel and the export. In place."""
+    """Vendor logins (spin): each item's Other wedding services, only the ones the vendor's rules match,
+    with the main service first when it matches (app/services/vendor_services.py). The list, the lead panel and the export. In place."""
     from app.services import vendor_services
 
     if flow != SPIN:
@@ -1152,10 +1158,12 @@ def vendor_services_view(db, viewer, data: dict, flow: str = SPIN) -> None:
     if view is None:
         return
     names = [c["name"] for c in data.get("columns", []) if _norm_name(c["name"]) == _norm_name(GIFT_KEY)]
+    main_key = main_service_column(data.get("columns", []))
     for item in data.get("items", []):
+        main = item.get(main_key) if main_key else None
         for name in names:
             if name in item:
-                item[name] = vendor_services.visible(view, item[name])
+                item[name] = vendor_services.visible(view, item[name], main)
 
 
 @router.get("/filter-options")
@@ -1234,8 +1242,18 @@ def merged_page(db, start: int, length: int, search, sort, order, branch, filter
             return True
         return item.get("origin") == "workflow" and bool(services_key) and is_gift(item.get(services_key))
 
-    # Partner rules and service conditions (assignment_rules): the lead's otherWeddingServices value
+    # Partner rules and service conditions (assignment_rules): the lead's otherWeddingServices value and
+    # its main service
     added_services = {lead.lead_key: crm_spin_leads.services_of(lead) for lead in added_page}
+    added_main = {lead.lead_key: crm_spin_leads.main_service_of(lead) for lead in added_page}
+    main_key = main_service_column(data["columns"])
+
+    def main_of(item) -> str | None:
+        key = str(item.get(pk))
+        if key in added_main:
+            return added_main[key]
+        value = item.get(main_key) if main_key else None
+        return None if value is None else str(value)
 
     def services_of(item) -> str | None:
         key = str(item.get(pk))
@@ -1256,6 +1274,7 @@ def merged_page(db, start: int, length: int, search, sort, order, branch, filter
         received=lambda i: i.get("created_at"),
         services=services_of if flow == SPIN else None,
         branch_id=(lambda i: i.get(branch_key)) if branch_key else None,     # branch vendor rules (by date)
+        main_service=main_of if flow == SPIN else None,
     )
     # The lead's branch (store), from the Branches page
     for item in items:
