@@ -42,7 +42,7 @@ per-vendor access rules, and the CRM details endpoint `PUT /leads/{source}/{lead
 23. [Search in lead lists](#23-search-in-lead-lists)
 24. [Default order of the lists (newest first)](#24-default-order-of-the-lists-newest-first)
 25. [WhatsApp alerts to vendors](#25-whatsapp-alerts-to-vendors)
-26. [Vendor logins: other vendors' Other wedding services hidden](#26-vendor-logins-other-vendors-other-wedding-services-hidden)
+26. [Vendor logins: only their own Other wedding services](#26-vendor-logins-only-their-own-other-wedding-services)
 27. [Update "Did not pick call"](#27-update-did-not-pick-call)
 28. [Filtered lists: caching and the background warm-up](#28-filtered-lists-caching-and-the-background-warm-up)
 29. [WhatsApp templates and contacts (managed in the app)](#29-whatsapp-templates-and-contacts-managed-in-the-app)
@@ -1866,8 +1866,8 @@ there were none (the old migration was never applied, and it was deleted).
 - `GET /spin-leads/filter-options` adds `other_services`: `[{value, count}]`, each individual
   service (values split on commas) with its number of leads, most common first. The options are the
   values actually present in the data (workflow rows and CRM spin leads), never a fixed list.
-- Vendor logins don't see, filter or search other vendors' services
-  ([section 26](#26-vendor-logins-other-vendors-other-wedding-services-hidden)).
+- Vendor logins see, filter and search only the services their own rules match
+  ([section 26](#26-vendor-logins-only-their-own-other-wedding-services)).
 
 ### Filling from Spin game
 
@@ -2934,48 +2934,49 @@ was never stored ("Not started yet").
 
 ---
 
-## 26. Vendor logins: other vendors' Other wedding services hidden
+## 26. Vendor logins: only their own Other wedding services
 
-On **spin** leads, a **vendor login** doesn't see the Other wedding services (`otherWeddingServices`)
-that belong to **another** vendor. Admins and view-only logins see everything, as before.
+On **spin** leads, a **vendor login** sees only the Other wedding services (`otherWeddingServices`)
+that **its own rules match**. Admins and view-only logins see everything, as before; Dhruva logins
+don't read spin leads (403), as before.
 
-**Whose services:** a vendor's services are
+**A vendor's services** (matched as the assignment matches them):
 
 - the keywords of its **service condition** ([section 22](#22-spin-assignment-rules); while that table
   has no rows, `SPIN_VENDOR_SERVICES`), matched as whole words, any case: `photography` covers
   `Photography & Videography`;
 - the keywords of its **partner rules**, whatever their dates (while that table has no rows, the
-  gifts setting), matched anywhere in the service, any case: `Wedding Gifts & Return Gifts` for Kraftyz.
+  gifts setting), matched anywhere in the service, any case: `Wedding Gifts & Return Gifts` for Lucksh.
 
 **What a vendor login sees of a lead's value:**
 
-- A service is hidden only when it belongs to another active vendor and not to this one.
-- **Not Interested** is never hidden.
-- Services no vendor names (Wedding Decor, Makeup Artists…) stay.
-- When hiding would leave **nothing**, the **original value** is shown.
+- Only the services that match its own keywords. Services no keyword of its own matches (Wedding Decor,
+  Makeup Artists, another vendor's) are left out.
+- **Not Interested** is always kept, for every vendor.
+- When **none** of the lead's services match (a lead assigned by hand, or a vendor with no condition
+  and no partner rule, or a paused condition and no partner rule), the **whole value** is shown.
+  Not Interested alone doesn't count as a match.
 
-With today's rules (Phodeo / OHP: photography, videography; RJ: also not interested; Kraftyz: gifts):
+With Phodeo / OHP: photography, videography; RJ: also not interested; Lucksh: the gifts partner rule:
 
-| Value | Phodeo / OHP | Kraftyz | RJ |
+| Value | Phodeo / OHP | Lucksh | RJ |
 |---|---|---|---|
-| `Photography & Videography, Wedding Decor, Wedding Gifts & Return Gifts` | `Photography & Videography, Wedding Decor` | `Wedding Decor, Wedding Gifts & Return Gifts` | `Photography & Videography, Wedding Decor` |
-| `Not Interested, Wedding Gifts & Return Gifts` | `Not Interested` | unchanged | `Not Interested` |
-| `Photography & Videography` | unchanged | unchanged (nothing would be left) | unchanged |
-
-A vendor with no services of its own (no condition, no partner rule) loses every service another
-vendor names, with the same "nothing left: the original value" rule.
+| `Photography & Videography, Wedding Gifts & Return Gifts, Makeup Artists` | `Photography & Videography` | `Wedding Gifts & Return Gifts` | `Photography & Videography` |
+| `Not Interested, Photography & Videography, Wedding Decor` | `Not Interested, Photography & Videography` | unchanged (none match) | `Not Interested, Photography & Videography` |
+| `Not Interested, Makeup Artists` | unchanged (none match) | unchanged (none match) | `Not Interested` |
 
 **Where:**
 
 | Place | For a vendor login |
 |---|---|
-| `GET /spin-leads` items (list and lead panel) | `additional_details.otherWeddingServices` as above (kept services joined with `", "`; nothing hidden: the value as it is) |
+| `GET /spin-leads` items (list, lead panel, search suggestions) | `additional_details.otherWeddingServices` as above (kept services joined with `", "`; nothing left out: the value as it is) |
 | `GET /crm-leads/spin/export` | the same in the Other wedding services column |
 | `GET /spin-leads/filter-options` | `other_services`: each service of what its own leads show, with its count |
-| `other_services` filter (list, stats, export) | matches what the vendor sees: Phodeo filtering `gifts` finds nothing |
+| `other_services` filter (list, stats, export) | matches what the vendor sees: Phodeo filtering `decor` finds nothing on a lead where it also has photography |
 | `search` (list, stats, export) | the Other wedding services text is searched as the vendor sees it; every other field as before |
 
-The lead itself is unchanged: the assignment rules still read the full value.
+Vendors have no other endpoint returning a spin lead's services (`GET /crm-leads/spin/{key}` is for
+admins and view-only logins). The lead itself is unchanged: the assignment rules still read the full value.
 
 ---
 

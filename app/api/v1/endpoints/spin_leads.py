@@ -1142,7 +1142,7 @@ def list_page(viewer, db, f: SpinFilters, page: int, page_size: int, sort, order
 
 
 def vendor_services_view(db, viewer, data: dict, flow: str = SPIN) -> None:
-    """Vendor logins (spin): each item's Other wedding services without the other vendors' services
+    """Vendor logins (spin): each item's Other wedding services, only the ones the vendor's rules match
     (app/services/vendor_services.py). The list, the lead panel and the export. In place."""
     from app.services import vendor_services
 
