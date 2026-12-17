@@ -88,6 +88,15 @@ def services_of(lead: CrmSpinLead) -> str | None:
     return None if value is None else _text(value)
 
 
+def main_service_of(lead: CrmSpinLead) -> str | None:
+    """The lead's main service (details "service", e.g. "Return Gifts"), as text: matched by the service
+    rule together with the Other wedding services (lead_crm.rule_services)."""
+    from app.api.v1.endpoints.spin_leads import MAIN_SERVICE_KEY
+
+    value = _details(lead).get(MAIN_SERVICE_KEY)
+    return None if value is None else _text(value)
+
+
 def koc_reason(lead: CrmSpinLead) -> str | None:
     """"budget", "quantity" or None: why the lead is (or isn't) a KOC -> Dhruva lead."""
     from app.api.v1.endpoints.spin_leads import koc_reason as reason_of
